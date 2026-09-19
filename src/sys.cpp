@@ -32,13 +32,23 @@ static void system_handle(void *arg)
     tasks_size = uxTaskGetNumberOfTasks();
     tasks = (TaskStatus_t *)malloc(sizeof(TaskStatus_t) * tasks_size);
     tasks_size = uxTaskGetSystemState(tasks, tasks_size, &tasktime);
-    LOGGER_INFO("task=%d", tasktime);
+#ifdef BUILD_DEBUG
+    UBaseType_t minStack = UINT32_MAX;
+#endif
 #ifdef SYSTEM_PRINT_INFORMATION
     LOGGER_INFO("CPU info:");
     LOGGER_INFO("  | Task | Percentage | Stack High |");
 #endif
     for (int i = 0; i < tasks_size; i++)
     {
+#ifdef BUILD_DEBUG
+      // 全任务最小栈余量(字节),逼近0即有溢出风险
+      const UBaseType_t stackMark = uxTaskGetStackHighWaterMark(tasks[i].xHandle);
+      if (stackMark < minStack)
+      {
+        minStack = stackMark;
+      }
+#endif
 #ifdef SYSTEM_PRINT_INFORMATION
       LOGGER_INFO("  | %s | %F | %d |\n", tasks[i].pcTaskName, tasks[i].ulRunTimeCounter * 100.0 / tasktime, uxTaskGetStackHighWaterMark(tasks[i].xHandle));
 #endif
@@ -67,6 +77,19 @@ static void system_handle(void *arg)
     heap_caps_get_info(&heapInfo, MALLOC_CAP_SPIRAM);
     systemInfo.psramUsedSize = heapInfo.total_allocated_bytes;
     systemInfo.psramTotalSize = heapInfo.total_allocated_bytes + heapInfo.total_free_bytes;
+
+#ifdef BUILD_DEBUG
+    // 调试汇总:每秒一行,双核CPU占用/内存用量与最大空闲块/全任务最小栈余量/电池
+    LOGGER_INFO("System CPU0:%.1f%% CPU1:%.1f%% IRAM:%u/%uKB(blk%uKB) PSRAM:%u/%uKB(blk%uKB) minStack:%uB BAT:%.2fV(%.0f%%) VCC:%.2fV CHG:%d",
+                systemInfo.cpu0Usage, systemInfo.cpu1Usage,
+                (unsigned)(systemInfo.iramUsedSize / 1024), (unsigned)(systemInfo.iramTotalSize / 1024),
+                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+                (unsigned)(systemInfo.psramUsedSize / 1024), (unsigned)(systemInfo.psramTotalSize / 1024),
+                (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024),
+                (unsigned)minStack,
+                power::getBATVoltage(), power::getBATPercent(),
+                power::getVCCVoltage(), power::isCharging() ? 1 : 0);
+#endif
 
 #ifdef SYSTEM_PRINT_INFORMATION
     LOGGER_INFO("Memory Info:");
