@@ -4,6 +4,7 @@
 #include "module/audio/encoder.h"
 #include "module/audio/buffer.h"
 
+#include <atomic>
 #include "cctype"
 #include "driver/i2s_std.h"
 #include "esp_ae_alc.h"
@@ -66,12 +67,42 @@ static esp_ae_ch_cvt_handle_t ch_cvt_handle = NULL;
 // 音频任务会持续使用I2S和效果器句柄，控制任务重配时必须等待当前帧处理完成，
 // 否则关闭句柄会与esp_ae_*_process并发并触发use-after-free。
 static SemaphoreHandle_t encoder_mutex = NULL;
+// 音频任务持续按DMA节拍运行且会立即重获互斥锁。记录等待中的控制调用，
+// 使音频任务在帧边界主动让出CPU，避免跨核RF任务永久饥饿。
+static std::atomic_uint32_t encoder_control_waiters{0};
 
-static bool powerOn = false;
+static volatile bool powerOn = false;
 
 // 当前实际生效增益(dB):命令值由i2s_gain保存,自动/峰值减少算法动态下调时同步更新,
 // 供状态包上报给接收端(rf任务读,int8_t原子读取)
 static volatile AudioGain encoderGain = 0;
+
+static bool encoderControlTake()
+{
+  encoder_control_waiters.fetch_add(1, std::memory_order_release);
+  if (xSemaphoreTake(encoder_mutex, portMAX_DELAY) == pdTRUE)
+  {
+    return true;
+  }
+  encoder_control_waiters.fetch_sub(1, std::memory_order_release);
+  return false;
+}
+
+static void encoderControlGive()
+{
+  xSemaphoreGive(encoder_mutex);
+  encoder_control_waiters.fetch_sub(1, std::memory_order_release);
+}
+
+static void encoderTaskGive()
+{
+  xSemaphoreGive(encoder_mutex);
+  if (encoder_control_waiters.load(std::memory_order_acquire) != 0)
+  {
+    // 等待方运行在另一个核心；短暂阻塞可保证其在本任务再次取锁前获得锁。
+    vTaskDelay(1);
+  }
+}
 
 #ifdef BUILD_DEBUG
 static void logI2SClock(i2s_chan_handle_t handle, uint32_t requested_rate, uint32_t mclk_multiple)
@@ -293,7 +324,7 @@ static void audioHandle(void *arg)
       // 下次启动自动增益时从确定状态重新开始，避免沿用上一次ALC实例的缓存值。
       auto_gain = 0;
       last_auto_gain = INT8_MIN;
-      xSemaphoreGive(encoder_mutex);
+      encoderTaskGive();
       vTaskDelay(pdMS_TO_TICKS(TASK_AUDIO_ENCODER_PERIOD));
       continue;
     }
@@ -501,7 +532,7 @@ static void audioHandle(void *arg)
         }
         if (!frame_valid)
         {
-          xSemaphoreGive(encoder_mutex);
+          encoderTaskGive();
           continue;
         }
         // 送到缓冲里面 (写完后再发布, 避免发送任务读到写了一半的数据)
@@ -590,7 +621,7 @@ static void audioHandle(void *arg)
       read_calls = 0;
     }
 #endif
-    xSemaphoreGive(encoder_mutex);
+    encoderTaskGive();
   }
 }
 
@@ -657,7 +688,7 @@ void audio::encoder::setup()
 
 void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioMode mode, AudioGain gain)
 {
-  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  if (encoder_mutex == NULL || !encoderControlTake())
   {
     return;
   }
@@ -698,7 +729,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     i2s_rx_handle = NULL;
     LOGGER_WARN("Audio Encoder cannot create I2S channel: %s", esp_err_to_name(i2s_result));
     encoderOffLocked(false);
-    xSemaphoreGive(encoder_mutex);
+    encoderControlGive();
     return;
   }
 
@@ -707,7 +738,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   {
     LOGGER_WARN("Audio Encoder cannot configure I2S: %s", esp_err_to_name(i2s_result));
     encoderOffLocked(false);
-    xSemaphoreGive(encoder_mutex);
+    encoderControlGive();
     return;
   }
 
@@ -716,7 +747,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   {
     LOGGER_WARN("Audio Encoder cannot enable I2S: %s", esp_err_to_name(i2s_result));
     encoderOffLocked(false);
-    xSemaphoreGive(encoder_mutex);
+    encoderControlGive();
     return;
   }
 #ifdef BUILD_DEBUG
@@ -734,7 +765,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   {
     LOGGER_WARN("Audio Encoder cannot create ALC: %d", static_cast<int>(ae_result));
     encoderOffLocked(false);
-    xSemaphoreGive(encoder_mutex);
+    encoderControlGive();
     return;
   }
   esp_ae_alc_set_gain(alc_handle, 0, gain);
@@ -755,7 +786,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     {
       LOGGER_WARN("Audio Encoder cannot create channel converter: %d", static_cast<int>(ae_result));
       encoderOffLocked(false);
-      xSemaphoreGive(encoder_mutex);
+      encoderControlGive();
       return;
     }
   }
@@ -773,7 +804,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     {
       LOGGER_WARN("Audio Encoder cannot create bit converter: %d", static_cast<int>(ae_result));
       encoderOffLocked(false);
-      xSemaphoreGive(encoder_mutex);
+      encoderControlGive();
       return;
     }
   }
@@ -781,12 +812,12 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   LOGGER_INFO("Audio Encoder is on: %luHz/%ubit/%uch mode=%u gain=%d.", static_cast<unsigned long>(i2s_rate),
               static_cast<unsigned int>(i2s_bit), static_cast<unsigned int>(i2s_channel),
               static_cast<unsigned int>(i2s_mode), static_cast<int>(i2s_gain));
-  xSemaphoreGive(encoder_mutex);
+  encoderControlGive();
 }
 
 void audio::encoder::off()
 {
-  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  if (encoder_mutex == NULL || !encoderControlTake())
   {
     return;
   }
@@ -794,35 +825,30 @@ void audio::encoder::off()
   {
     encoderOffLocked(true);
   }
-  xSemaphoreGive(encoder_mutex);
+  encoderControlGive();
 }
 
 bool audio::encoder::isOn()
 {
-  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
-  {
-    return false;
-  }
-  const bool on = powerOn;
-  xSemaphoreGive(encoder_mutex);
-  return on;
+  // 单字节状态读取不等待音频热路径，避免RF状态包发送被互斥锁阻塞。
+  return powerOn;
 }
 
 // 设置增益模式
 void audio::encoder::setMode(AudioMode mode)
 {
-  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  if (encoder_mutex == NULL || !encoderControlTake())
   {
     return;
   }
   i2s_mode = mode;
-  xSemaphoreGive(encoder_mutex);
+  encoderControlGive();
 }
 
 // 设置增益(dB)
 void audio::encoder::setGain(AudioGain gain)
 {
-  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  if (encoder_mutex == NULL || !encoderControlTake())
   {
     return;
   }
@@ -833,19 +859,14 @@ void audio::encoder::setGain(AudioGain gain)
     esp_ae_alc_set_gain(alc_handle, 0, gain);
     esp_ae_alc_set_gain(alc_handle, 1, gain);
   }
-  xSemaphoreGive(encoder_mutex);
+  encoderControlGive();
 }
 
 // 获取当前实际生效增益(dB)
 AudioGain audio::encoder::getGain()
 {
-  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
-  {
-    return encoderGain;
-  }
-  const AudioGain gain = encoderGain;
-  xSemaphoreGive(encoder_mutex);
-  return gain;
+  // 单字节状态读取不等待音频热路径，避免RF状态包发送被互斥锁阻塞。
+  return encoderGain;
 }
 
 void audio::encoder::setLowLatencyFilter(bool on)
