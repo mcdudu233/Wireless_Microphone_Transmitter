@@ -75,8 +75,9 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf ***buffers)
 
   AudioData *newest = getAudioDataFront();
   AudioData *audio = newest;
+  const int32_t pending = wifiStarted ? static_cast<int32_t>(newest->num - wifiLastNumber) : 1;
 #ifdef BUILD_DEBUG
-  const uint32_t backlog = wifiStarted ? newest->num - wifiLastNumber : 1;
+  const uint32_t backlog = pending > 0 ? static_cast<uint32_t>(pending) : 0;
   if (backlog > wifi_debug_stats.max_backlog)
   {
     wifi_debug_stats.max_backlog = backlog;
@@ -84,11 +85,17 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf ***buffers)
 #endif
   if (wifiStarted)
   {
+    // RF每1ms轮询、音频每4ms产出一帧；pending<=0只是正常等待，不是缓冲覆盖。
+    if (pending <= 0)
+    {
+      return 0;
+    }
     audio = getAudioDataFromNumber(wifiLastNumber + 1);
     if (audio == nullptr)
     {
 #ifdef BUILD_DEBUG
-      wifi_debug_stats.skipped_frames += newest->num - wifiLastNumber - 1;
+      // 只有下一帧已滑出历史窗口才跳到最新帧，并统计真正丢弃的中间帧。
+      wifi_debug_stats.skipped_frames += static_cast<uint32_t>(pending) - 1;
 #endif
       audio = newest;
     }

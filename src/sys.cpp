@@ -34,6 +34,7 @@ static void system_handle(void *arg)
     tasks_size = uxTaskGetSystemState(tasks, tasks_size, &tasktime);
 #ifdef BUILD_DEBUG
     UBaseType_t minStack = UINT32_MAX;
+    char minStackTask[configMAX_TASK_NAME_LEN] = "-";
 #endif
 #ifdef SYSTEM_PRINT_INFORMATION
     LOGGER_INFO("CPU info:");
@@ -48,10 +49,13 @@ static void system_handle(void *arg)
       if (tasks[i].usStackHighWaterMark < minStack)
       {
         minStack = tasks[i].usStackHighWaterMark;
+        strlcpy(minStackTask, tasks[i].pcTaskName, sizeof(minStackTask));
       }
 #endif
 #ifdef SYSTEM_PRINT_INFORMATION
-      LOGGER_INFO("  | %s | %F | %d |\n", tasks[i].pcTaskName, tasks[i].ulRunTimeCounter * 100.0 / tasktime, uxTaskGetStackHighWaterMark(tasks[i].xHandle));
+      LOGGER_INFO("  | %s | %F | %uB |\n", tasks[i].pcTaskName,
+                  tasks[i].ulRunTimeCounter * 100.0 / tasktime,
+                  static_cast<unsigned int>(tasks[i].usStackHighWaterMark));
 #endif
       // 找到空闲任务
       if (strcmp(tasks[i].pcTaskName, "IDLE0") == 0)
@@ -81,13 +85,13 @@ static void system_handle(void *arg)
 
 #ifdef BUILD_DEBUG
     // 调试汇总:每秒一行,双核CPU占用/内存用量与最大空闲块/全任务最小栈余量/电池
-    LOGGER_INFO("System CPU0:%.1f%% CPU1:%.1f%% IRAM:%u/%uKB(blk%uKB) PSRAM:%u/%uKB(blk%uKB) minStack:%uB BAT:%.2fV(%.0f%%) VCC:%.2fV CHG:%d",
+    LOGGER_INFO("System CPU0:%.1f%% CPU1:%.1f%% IRAM:%u/%uKB(blk%uKB) PSRAM:%u/%uKB(blk%uKB) minStack:%s/%uB BAT:%.2fV(%.0f%%) VCC:%.2fV CHG:%d",
                 systemInfo.cpu0Usage, systemInfo.cpu1Usage,
                 (unsigned)(systemInfo.iramUsedSize / 1024), (unsigned)(systemInfo.iramTotalSize / 1024),
                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
                 (unsigned)(systemInfo.psramUsedSize / 1024), (unsigned)(systemInfo.psramTotalSize / 1024),
                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024),
-                (unsigned)minStack,
+                minStackTask, (unsigned)minStack,
                 power::getBATVoltage(), power::getBATPercent(),
                 power::getVCCVoltage(), power::isCharging() ? 1 : 0);
 #endif

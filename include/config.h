@@ -30,6 +30,7 @@
 #define TASK_AUDIO_ENCODER_PERIOD 4 // 这里必须和编码器轮询周期一样！
 #define TASK_AUDIO_ENCODER_PRIORITY 5
 #define TASK_AUDIO_ENCODER_STACK 3072
+#define TASK_AUDIO_ENCODER_DEBUG_STACK 4096
 
 #define TASK_TUSB_CORE 1
 #define TASK_TUSB_PRIORITY 3
@@ -40,6 +41,7 @@
 #define TASK_RF_PRIORITY 8
 // 模式切换会在本任务内联调用WiFi/NimBLE的关闭与初始化(调用链很深),加大栈深防止溢出
 #define TASK_RF_STACK 6144
+#define TASK_RF_DEBUG_STACK 4096
 
 // 射频模式
 enum RFMode : uint8_t

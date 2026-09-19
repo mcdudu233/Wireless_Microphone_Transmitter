@@ -15,6 +15,14 @@
 #include "freertos/idf_additions.h"
 #include "lwip/err.h"
 #include "lwip/api.h"
+
+// ESP-IDF 5.5的闭源WiFi库通过此内部函数取得任务栈大小，默认3584B；
+// 链接器--wrap仅替换该查询结果，不改变驱动实现和任务优先级/绑核。
+extern "C" uint32_t __wrap_config_get_wifi_task_stack_size()
+{
+  return WIFI_DRIVER_TASK_STACK;
+}
+
 static bool wifiIsOpen = false;
 static bool wifiIsClosing = false;
 static bool netifInitialized = false;
@@ -1607,7 +1615,7 @@ void rf::setup()
   // 启动发送接收线程
   xTaskCreatePinnedToCore(rf_handle, "rf_handle", TASK_RF_STACK, NULL, TASK_RF_PRIORITY, NULL, TASK_RF_CORE);
 #ifdef BUILD_DEBUG
-  if (xTaskCreatePinnedToCoreWithCaps(rfDebugHandle, "rf_debug", 2560, nullptr, 1, nullptr,
+  if (xTaskCreatePinnedToCoreWithCaps(rfDebugHandle, "rf_debug", TASK_RF_DEBUG_STACK, nullptr, 1, nullptr,
                                       1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
   {
     LOGGER_INFO("RF debug task creation failed.");

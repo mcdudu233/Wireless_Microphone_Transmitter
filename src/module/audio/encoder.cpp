@@ -695,7 +695,7 @@ void audio::encoder::setup()
   digitalWrite(AUDIO_ENCODER_MD1, LOW);
   xTaskCreatePinnedToCore(audioHandle, "audio_encoder_handle", TASK_AUDIO_ENCODER_STACK, NULL, TASK_AUDIO_ENCODER_PRIORITY, NULL, TASK_AUDIO_ENCODER_CORE);
 #ifdef BUILD_DEBUG
-  if (xTaskCreatePinnedToCoreWithCaps(encoderDebugHandle, "audio_encoder_debug", 3072, nullptr, 1, nullptr,
+  if (xTaskCreatePinnedToCoreWithCaps(encoderDebugHandle, "audio_encoder_debug", TASK_AUDIO_ENCODER_DEBUG_STACK, nullptr, 1, nullptr,
                                       0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
   {
     LOGGER_INFO("Audio Encoder debug task creation failed.");
