@@ -10,6 +10,7 @@
 #include "esp_ae_bit_cvt.h"
 #include "esp_ae_ch_cvt.h"
 #include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
 
 // I2S 参数
 static const i2s_chan_config_t i2s_chan_cfg = {
@@ -62,6 +63,9 @@ static i2s_chan_handle_t i2s_rx_handle;
 static esp_ae_alc_handle_t alc_handle = NULL;
 static esp_ae_bit_cvt_handle_t bit_cvt_handle = NULL;
 static esp_ae_ch_cvt_handle_t ch_cvt_handle = NULL;
+// 音频任务会持续使用I2S和效果器句柄，控制任务重配时必须等待当前帧处理完成，
+// 否则关闭句柄会与esp_ae_*_process并发并触发use-after-free。
+static SemaphoreHandle_t encoder_mutex = NULL;
 
 static bool powerOn = false;
 
@@ -279,15 +283,23 @@ static void audioHandle(void *arg)
 
   while (true)
   {
-    // 开启后由I2S DMA的阻塞读取定节拍，并在任务短暂延迟后连续取走已积压的DMA数据。
-    // 固定4ms系统延时会错过追赶机会，最终让发送帧率低于硬件采样率。
-    if (!powerOn)
+    if (xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
     {
-      vTaskDelay(pdMS_TO_TICKS(TASK_AUDIO_ENCODER_PERIOD));
+      continue;
     }
 
-    // 启动了芯片才读取数据
-    if (powerOn)
+    if (!powerOn)
+    {
+      // 下次启动自动增益时从确定状态重新开始，避免沿用上一次ALC实例的缓存值。
+      auto_gain = 0;
+      last_auto_gain = INT8_MIN;
+      xSemaphoreGive(encoder_mutex);
+      vTaskDelay(pdMS_TO_TICKS(TASK_AUDIO_ENCODER_PERIOD));
+      continue;
+    }
+
+    // 开启后由I2S DMA的阻塞读取定节拍，并在任务短暂延迟后连续取走已积压的DMA数据。
+    // 互斥锁覆盖整帧处理，确保控制任务不会在处理中释放I2S或效果器句柄。
     {
       size = (uint32_t)i2s_rate / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL;
       bytes_read = 0;
@@ -489,6 +501,7 @@ static void audioHandle(void *arg)
         }
         if (!frame_valid)
         {
+          xSemaphoreGive(encoder_mutex);
           continue;
         }
         // 送到缓冲里面 (写完后再发布, 避免发送任务读到写了一半的数据)
@@ -533,13 +546,6 @@ static void audioHandle(void *arg)
 #endif
       }
     }
-    else
-    {
-      // 下次启动自动增益时从确定状态重新开始，避免沿用上一次ALC实例的缓存值。
-      auto_gain = 0;
-      last_auto_gain = INT8_MIN;
-    }
-
 #ifdef BUILD_DEBUG
     if (millis() - level_log_time >= 1000)
     {
@@ -584,12 +590,54 @@ static void audioHandle(void *arg)
       read_calls = 0;
     }
 #endif
+    xSemaphoreGive(encoder_mutex);
+  }
+}
+
+// 调用方必须持有encoder_mutex。即使初始化中途失败也清理所有已创建资源。
+static void encoderOffLocked(bool log_stopped)
+{
+  powerOn = false;
+  if (ch_cvt_handle != NULL)
+  {
+    esp_ae_ch_cvt_close(ch_cvt_handle);
+    ch_cvt_handle = NULL;
+  }
+  if (bit_cvt_handle != NULL)
+  {
+    esp_ae_bit_cvt_close(bit_cvt_handle);
+    bit_cvt_handle = NULL;
+  }
+  if (alc_handle != NULL)
+  {
+    esp_ae_alc_close(alc_handle);
+    alc_handle = NULL;
+  }
+  if (i2s_rx_handle != NULL)
+  {
+    i2s_channel_disable(i2s_rx_handle);
+    i2s_del_channel(i2s_rx_handle);
+    i2s_rx_handle = NULL;
+  }
+  if (audio::power::isOn())
+  {
+    audio::power::off();
+  }
+  if (log_stopped)
+  {
+    LOGGER_INFO("Audio Encoder is off.");
   }
 }
 
 void audio::encoder::setup()
 {
   LOGGER_INFO("Audio Encoder is starting...");
+  encoder_mutex = xSemaphoreCreateMutex();
+  if (encoder_mutex == NULL)
+  {
+    LOGGER_ERROR("Audio Encoder cannot create mutex.");
+    return;
+  }
   i2s_data1 = (uint32_t *)heap_caps_malloc(AUDIO_ENCODER_RATE / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
   i2s_data2 = (uint32_t *)heap_caps_malloc(AUDIO_ENCODER_RATE / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
   pinMode(AUDIO_ENCODER_MD0, OUTPUT);
@@ -609,9 +657,14 @@ void audio::encoder::setup()
 
 void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioMode mode, AudioGain gain)
 {
+  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return;
+  }
+
   if (powerOn)
   {
-    off();
+    encoderOffLocked(true);
   }
 
   // 启动电源
@@ -644,6 +697,8 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   {
     i2s_rx_handle = NULL;
     LOGGER_WARN("Audio Encoder cannot create I2S channel: %s", esp_err_to_name(i2s_result));
+    encoderOffLocked(false);
+    xSemaphoreGive(encoder_mutex);
     return;
   }
 
@@ -651,8 +706,8 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   if (i2s_result != ESP_OK)
   {
     LOGGER_WARN("Audio Encoder cannot configure I2S: %s", esp_err_to_name(i2s_result));
-    i2s_del_channel(i2s_rx_handle);
-    i2s_rx_handle = NULL;
+    encoderOffLocked(false);
+    xSemaphoreGive(encoder_mutex);
     return;
   }
 
@@ -660,9 +715,8 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   if (i2s_result != ESP_OK)
   {
     LOGGER_WARN("Audio Encoder cannot enable I2S: %s", esp_err_to_name(i2s_result));
-    i2s_del_channel(i2s_rx_handle);
-    i2s_rx_handle = NULL;
-    audio::power::off();
+    encoderOffLocked(false);
+    xSemaphoreGive(encoder_mutex);
     return;
   }
 #ifdef BUILD_DEBUG
@@ -675,7 +729,14 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
       .channel = I2S_SLOT_MODE_STEREO,
       .bits_per_sample = I2S_DATA_BIT_WIDTH_32BIT,
   };
-  esp_ae_alc_open(&alc_cfg, &alc_handle);
+  esp_ae_err_t ae_result = esp_ae_alc_open(&alc_cfg, &alc_handle);
+  if (ae_result != ESP_AE_ERR_OK)
+  {
+    LOGGER_WARN("Audio Encoder cannot create ALC: %d", static_cast<int>(ae_result));
+    encoderOffLocked(false);
+    xSemaphoreGive(encoder_mutex);
+    return;
+  }
   esp_ae_alc_set_gain(alc_handle, 0, gain);
   esp_ae_alc_set_gain(alc_handle, 1, gain);
   // 启动通道转换
@@ -689,7 +750,14 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
         .weight = NULL,
         .weight_len = 0,
     };
-    esp_ae_ch_cvt_open(&ch_cvt_cfg, &ch_cvt_handle);
+    ae_result = esp_ae_ch_cvt_open(&ch_cvt_cfg, &ch_cvt_handle);
+    if (ae_result != ESP_AE_ERR_OK)
+    {
+      LOGGER_WARN("Audio Encoder cannot create channel converter: %d", static_cast<int>(ae_result));
+      encoderOffLocked(false);
+      xSemaphoreGive(encoder_mutex);
+      return;
+    }
   }
   // 启动比特转换
   if (bit != AUDIO_BIT_32)
@@ -700,66 +768,64 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
         .src_bits = I2S_DATA_BIT_WIDTH_32BIT,
         .dest_bits = (uint8_t)bit,
     };
-    esp_ae_bit_cvt_open(&bit_cvt_cfg, &bit_cvt_handle);
+    ae_result = esp_ae_bit_cvt_open(&bit_cvt_cfg, &bit_cvt_handle);
+    if (ae_result != ESP_AE_ERR_OK)
+    {
+      LOGGER_WARN("Audio Encoder cannot create bit converter: %d", static_cast<int>(ae_result));
+      encoderOffLocked(false);
+      xSemaphoreGive(encoder_mutex);
+      return;
+    }
   }
   powerOn = true;
   LOGGER_INFO("Audio Encoder is on: %luHz/%ubit/%uch mode=%u gain=%d.", static_cast<unsigned long>(i2s_rate),
               static_cast<unsigned int>(i2s_bit), static_cast<unsigned int>(i2s_channel),
               static_cast<unsigned int>(i2s_mode), static_cast<int>(i2s_gain));
+  xSemaphoreGive(encoder_mutex);
 }
 
 void audio::encoder::off()
 {
+  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return;
+  }
   if (powerOn)
   {
-    powerOn = false;
-    // 关闭各类模块
-    if (ch_cvt_handle != NULL)
-    {
-      esp_ae_ch_cvt_close(ch_cvt_handle);
-      ch_cvt_handle = NULL;
-    }
-    if (bit_cvt_handle != NULL)
-    {
-      esp_ae_bit_cvt_close(bit_cvt_handle);
-      bit_cvt_handle = NULL;
-    }
-    if (alc_handle != NULL)
-    {
-      esp_ae_alc_close(alc_handle);
-      alc_handle = NULL;
-    }
-    // 关闭 i2s
-    i2s_chan_handle_t old_handle = i2s_rx_handle;
-    if (old_handle != NULL)
-    {
-      i2s_channel_disable(old_handle);
-      i2s_del_channel(old_handle);
-    }
-    i2s_rx_handle = NULL;
-    // 关闭电源
-    if (audio::power::isOn())
-    {
-      audio::power::off();
-    }
-    LOGGER_INFO("Audio Encoder is off.");
+    encoderOffLocked(true);
   }
+  xSemaphoreGive(encoder_mutex);
 }
 
 bool audio::encoder::isOn()
 {
-  return powerOn;
+  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return false;
+  }
+  const bool on = powerOn;
+  xSemaphoreGive(encoder_mutex);
+  return on;
 }
 
 // 设置增益模式
 void audio::encoder::setMode(AudioMode mode)
 {
+  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return;
+  }
   i2s_mode = mode;
+  xSemaphoreGive(encoder_mutex);
 }
 
 // 设置增益(dB)
 void audio::encoder::setGain(AudioGain gain)
 {
+  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return;
+  }
   if (alc_handle != NULL)
   {
     i2s_gain = gain;
@@ -767,12 +833,19 @@ void audio::encoder::setGain(AudioGain gain)
     esp_ae_alc_set_gain(alc_handle, 0, gain);
     esp_ae_alc_set_gain(alc_handle, 1, gain);
   }
+  xSemaphoreGive(encoder_mutex);
 }
 
 // 获取当前实际生效增益(dB)
 AudioGain audio::encoder::getGain()
 {
-  return encoderGain;
+  if (encoder_mutex == NULL || xSemaphoreTake(encoder_mutex, portMAX_DELAY) != pdTRUE)
+  {
+    return encoderGain;
+  }
+  const AudioGain gain = encoderGain;
+  xSemaphoreGive(encoder_mutex);
+  return gain;
 }
 
 void audio::encoder::setLowLatencyFilter(bool on)
