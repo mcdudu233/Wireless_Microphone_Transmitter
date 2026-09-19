@@ -7,7 +7,6 @@
 #include <atomic>
 #include "cctype"
 #include "driver/i2s_std.h"
-#include "esp_ae_alc.h"
 #include "esp_ae_bit_cvt.h"
 #include "esp_ae_ch_cvt.h"
 #include "freertos/idf_additions.h"
@@ -61,7 +60,6 @@ static AudioGain i2s_gain;
 
 // 音频处理
 static i2s_chan_handle_t i2s_rx_handle;
-static esp_ae_alc_handle_t alc_handle = NULL;
 static esp_ae_bit_cvt_handle_t bit_cvt_handle = NULL;
 static esp_ae_ch_cvt_handle_t ch_cvt_handle = NULL;
 // 音频任务会持续使用I2S和效果器句柄，控制任务重配时必须等待当前帧处理完成，
@@ -277,6 +275,42 @@ static float dBFromV(float v)
   return 20.0f * log10f(v);
 }
 
+// 线性增益(正增益=放大,负增益=衰减,0dB直接旁路)。
+// 取代esp_ae_alc:该库对正增益执行峰值跟踪AGC,且输入低于约-70dBFS时
+// 无论增益设多少都会被内置噪声门压成静音(麦克风原始电平约-72dBFS恰在门限之下),
+// 故自实现纯增益,门限语义由上方AGC_NOISE_GATE显式控制。
+// PCM1822有效精度24位,float乘法(24位尾数)不损失有效数据;
+// 饱和限幅防止大增益下int32溢出回绕。
+static void applyGain(const uint32_t *input, uint32_t *output, size_t sample_num, float gain_db)
+{
+  const size_t total = sample_num * AUDIO_ENCODER_CHANNEL;
+  const float gain_linear = pow10f(gain_db / 20.0f);
+  if (gain_linear >= 0.999f && gain_linear <= 1.001f)
+  {
+    if (input != output)
+    {
+      memcpy(output, input, total * sizeof(uint32_t));
+    }
+    return;
+  }
+  for (size_t i = 0; i < total; i++)
+  {
+    const float scaled = static_cast<float>(static_cast<int32_t>(input[i])) * gain_linear;
+    if (scaled >= 2147483648.0f)
+    {
+      output[i] = static_cast<uint32_t>(INT32_MAX);
+    }
+    else if (scaled <= -2147483648.0f)
+    {
+      output[i] = static_cast<uint32_t>(INT32_MIN);
+    }
+    else
+    {
+      output[i] = static_cast<uint32_t>(static_cast<int32_t>(scaled));
+    }
+  }
+}
+
 // 实时处理音频数据
 // static int64_t read_len = 0;
 // static int64_t read_loss = 0;
@@ -368,12 +402,13 @@ static void audioHandle(void *arg)
         sample_num = size * 8 / AUDIO_ENCODER_BIT / AUDIO_ENCODER_CHANNEL;
         bool in_data1 = true;
         bool frame_valid = true;
-        // 增益
-        if (alc_handle != NULL)
+        // 增益:先应用当前增益(自动模式用平滑中的auto_gain,其余用i2s_gain),
+        // 再按输入电平更新下一帧增益。自实现线性增益,详见applyGain()注释。
         {
-          if (esp_ae_alc_process(alc_handle, sample_num, i2s_data1, i2s_data2) == ESP_OK)
-          {
-            switch (i2s_mode)
+          applyGain(i2s_data1, i2s_data2, sample_num,
+                    i2s_mode == AUDIO_MODE_AUTO ? auto_gain : static_cast<float>(i2s_gain));
+          in_data1 = false;
+          switch (i2s_mode)
             {
             // 自动增益
             case AUDIO_MODE_AUTO:
@@ -425,8 +460,7 @@ static void audioHandle(void *arg)
                 const int8_t requested_auto_gain = static_cast<int8_t>(auto_gain);
                 if (requested_auto_gain != last_auto_gain)
                 {
-                  esp_ae_alc_set_gain(alc_handle, 0, requested_auto_gain);
-                  esp_ae_alc_set_gain(alc_handle, 1, requested_auto_gain);
+                  // 增益已由上方applyGain按auto_gain直接应用
                   last_auto_gain = requested_auto_gain;
                   encoderGain = requested_auto_gain;
                 }
@@ -464,10 +498,9 @@ static void audioHandle(void *arg)
                   }
                   if (new_gain != i2s_gain)
                   {
+                    // 增益已由上方applyGain按i2s_gain直接应用
                     i2s_gain = new_gain;
                     encoderGain = new_gain;
-                    esp_ae_alc_set_gain(alc_handle, 0, new_gain);
-                    esp_ae_alc_set_gain(alc_handle, 1, new_gain);
                   }
                 }
               }
@@ -476,20 +509,10 @@ static void audioHandle(void *arg)
             // 手动增益
             case AUDIO_MODE_MANUAL:
             {
-              // 固定增益已在on()/setGain()中设置，不必每4ms重复配置ALC。
+              // 固定增益已由上方applyGain按i2s_gain应用。
               break;
             }
             }
-            in_data1 = false;
-          }
-          else
-          {
-            LOGGER_WARN("Audio Encoder's ALC process failed!");
-            frame_valid = false;
-#ifdef BUILD_DEBUG
-            process_errors++;
-#endif
-          }
         }
         // 声道转换
         if (frame_valid && ch_cvt_handle != NULL)
@@ -639,11 +662,6 @@ static void encoderOffLocked(bool log_stopped)
     esp_ae_bit_cvt_close(bit_cvt_handle);
     bit_cvt_handle = NULL;
   }
-  if (alc_handle != NULL)
-  {
-    esp_ae_alc_close(alc_handle);
-    alc_handle = NULL;
-  }
   if (i2s_rx_handle != NULL)
   {
     i2s_channel_disable(i2s_rx_handle);
@@ -754,22 +772,9 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   logI2SClock(i2s_rx_handle, static_cast<uint32_t>(i2s_rate),
               static_cast<uint32_t>(I2S_MCLK_MULTIPLE_256));
 #endif
-  // 启动增益模块
-  esp_ae_alc_cfg_t alc_cfg = {
-      .sample_rate = (uint32_t)rate,
-      .channel = I2S_SLOT_MODE_STEREO,
-      .bits_per_sample = I2S_DATA_BIT_WIDTH_32BIT,
-  };
-  esp_ae_err_t ae_result = esp_ae_alc_open(&alc_cfg, &alc_handle);
-  if (ae_result != ESP_AE_ERR_OK)
-  {
-    LOGGER_WARN("Audio Encoder cannot create ALC: %d", static_cast<int>(ae_result));
-    encoderOffLocked(false);
-    encoderControlGive();
-    return;
-  }
-  esp_ae_alc_set_gain(alc_handle, 0, gain);
-  esp_ae_alc_set_gain(alc_handle, 1, gain);
+  // 增益由audioHandle内的applyGain直接应用,不再依赖esp_ae_alc
+  // (该库对正增益执行峰值跟踪AGC且内置约-70dBFS噪声门,
+  //  麦克风原始电平恰在门限之下,小信号无论增益设多少都会被压成静音)
   // 启动通道转换
   if (channel == AUDIO_CHANNEL_SINGLE)
   {
@@ -781,7 +786,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
         .weight = NULL,
         .weight_len = 0,
     };
-    ae_result = esp_ae_ch_cvt_open(&ch_cvt_cfg, &ch_cvt_handle);
+    const esp_ae_err_t ae_result = esp_ae_ch_cvt_open(&ch_cvt_cfg, &ch_cvt_handle);
     if (ae_result != ESP_AE_ERR_OK)
     {
       LOGGER_WARN("Audio Encoder cannot create channel converter: %d", static_cast<int>(ae_result));
@@ -799,7 +804,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
         .src_bits = I2S_DATA_BIT_WIDTH_32BIT,
         .dest_bits = (uint8_t)bit,
     };
-    ae_result = esp_ae_bit_cvt_open(&bit_cvt_cfg, &bit_cvt_handle);
+    const esp_ae_err_t ae_result = esp_ae_bit_cvt_open(&bit_cvt_cfg, &bit_cvt_handle);
     if (ae_result != ESP_AE_ERR_OK)
     {
       LOGGER_WARN("Audio Encoder cannot create bit converter: %d", static_cast<int>(ae_result));
@@ -852,13 +857,9 @@ void audio::encoder::setGain(AudioGain gain)
   {
     return;
   }
-  if (alc_handle != NULL)
-  {
-    i2s_gain = gain;
-    encoderGain = gain;
-    esp_ae_alc_set_gain(alc_handle, 0, gain);
-    esp_ae_alc_set_gain(alc_handle, 1, gain);
-  }
+  // 增益由音频任务下一帧经applyGain直接应用
+  i2s_gain = gain;
+  encoderGain = gain;
   encoderControlGive();
 }
 
