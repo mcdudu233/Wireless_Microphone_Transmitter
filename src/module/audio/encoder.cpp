@@ -60,6 +60,9 @@ static AudioBit i2s_bit;
 static AudioCodec i2s_codec;
 static AudioMode i2s_mode;
 static AudioGain i2s_gain;
+// PCM1822输入增强(已按芯片能力收敛):MD0低延迟滤波器≤96kHz,MD1动态范围增强≤48kHz
+static bool i2s_low_latency;
+static bool i2s_dre;
 
 // 音频处理
 static i2s_chan_handle_t i2s_rx_handle;
@@ -899,6 +902,8 @@ void audio::encoder::setup()
   // 默认关闭低延迟模式 保证音质
   digitalWrite(AUDIO_ENCODER_MD0, LOW);
   digitalWrite(AUDIO_ENCODER_MD1, LOW);
+  i2s_low_latency = false;
+  i2s_dre = false;
   xTaskCreatePinnedToCore(audioHandle, "audio_encoder_handle", TASK_AUDIO_ENCODER_STACK, NULL, TASK_AUDIO_ENCODER_PRIORITY, NULL, TASK_AUDIO_ENCODER_CORE);
 #ifdef BUILD_DEBUG
   if (xTaskCreatePinnedToCoreWithCaps(encoderDebugHandle, "audio_encoder_debug", TASK_AUDIO_ENCODER_DEBUG_STACK, nullptr, 1, nullptr,
@@ -911,7 +916,7 @@ void audio::encoder::setup()
 }
 
 void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec,
-                        AudioMode mode, AudioGain gain)
+                        AudioMode mode, AudioGain gain, bool lowLatency, bool dre)
 {
   if (encoder_mutex == NULL || !encoderControlTake())
   {
@@ -928,6 +933,13 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   {
     audio::power::on();
   }
+
+  // PCM1822要求MD0/MD1在上电后、ASI时钟输出前达到目标电平(手册第10节上电时序);
+  // 先按芯片能力收敛:低延迟滤波器仅≤96kHz,DRE仅≤48kHz,超限自动按关闭应用
+  i2s_low_latency = lowLatency && rate <= AUDIO_RATE_96000;
+  i2s_dre = dre && rate <= AUDIO_RATE_48000;
+  digitalWrite(AUDIO_ENCODER_MD0, i2s_low_latency ? HIGH : LOW);
+  digitalWrite(AUDIO_ENCODER_MD1, i2s_dre ? HIGH : LOW);
 
   i2s_channel = channel;
   i2s_rate = rate;
@@ -1029,10 +1041,10 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     return;
   }
   powerOn = true;
-  LOGGER_INFO("Audio Encoder is on: %luHz/%ubit/%uch codec=%u mode=%u gain=%d.", static_cast<unsigned long>(i2s_rate),
+  LOGGER_INFO("Audio Encoder is on: %luHz/%ubit/%uch codec=%u mode=%u gain=%d lowLatency=%u dre=%u.", static_cast<unsigned long>(i2s_rate),
               static_cast<unsigned int>(i2s_bit), static_cast<unsigned int>(i2s_channel),
               static_cast<unsigned int>(i2s_codec), static_cast<unsigned int>(i2s_mode),
-              static_cast<int>(i2s_gain));
+              static_cast<int>(i2s_gain), i2s_low_latency ? 1u : 0u, i2s_dre ? 1u : 0u);
   encoderControlGive();
 }
 
@@ -1094,28 +1106,4 @@ bool audio::encoder::getCodecInfo(AudioCodecInfo &info, uint32_t &revision)
   revision = codec_info_revision;
   encoderControlGive();
   return revision != 0;
-}
-
-void audio::encoder::setLowLatencyFilter(bool on)
-{
-  if (on)
-  {
-    digitalWrite(AUDIO_ENCODER_MD0, HIGH);
-  }
-  else
-  {
-    digitalWrite(AUDIO_ENCODER_MD0, LOW);
-  }
-}
-
-void audio::encoder::setDRE(bool on)
-{
-  if (on)
-  {
-    digitalWrite(AUDIO_ENCODER_MD1, HIGH);
-  }
-  else
-  {
-    digitalWrite(AUDIO_ENCODER_MD1, LOW);
-  }
 }

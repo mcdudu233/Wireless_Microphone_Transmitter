@@ -6,7 +6,7 @@
 #define CONFIG_NAME "config"
 #define CONFIG_DATA_NAME "config"
 #define CONFIG_VERSION_NAME "version"
-#define CONFIG_VERSION_VALUE 0x0102 // 前两位大版本号 后两位小版本号（V1.2）
+#define CONFIG_VERSION_VALUE 0x0103 // 前两位大版本号 后两位小版本号（V1.3）
 
 // USB bcdDevice 用的 BCD 编码版本号，由 CONFIG_VERSION_VALUE 自动派生（大/小版本均限 0~99）
 // 修改版本号时只需修改 CONFIG_VERSION_VALUE，请勿单独改动此处
@@ -153,6 +153,10 @@ namespace config
       AudioCodec codec = AUDIO_CODEC_NONE;
       AudioMode mode = AUDIO_MODE_AUTO;
       AudioGain gain = 0;
+      // PCM1822 MD0:低延迟滤波器(芯片仅支持96kHz及以下,超限自动按关闭应用)
+      bool lowLatency = false;
+      // PCM1822 MD1:动态范围增强DRE(芯片仅支持48kHz及以下,超限自动按关闭应用)
+      bool dre = false;
     } audio;
   };
   extern StatusValue status;

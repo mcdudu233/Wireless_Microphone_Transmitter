@@ -30,7 +30,8 @@
 namespace audio::encoder
 {
   void setup();
-  void on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec, AudioMode mode, AudioGain gain);
+  void on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec, AudioMode mode, AudioGain gain,
+          bool lowLatency, bool dre);
   void off();
   bool isOn();
 
@@ -41,9 +42,4 @@ namespace audio::encoder
   // 获取当前实际生效增益(dB):自动增益/峰值减少模式下随算法动态变化
   AudioGain getGain();
   bool getCodecInfo(AudioCodecInfo &info, uint32_t &revision);
-
-  // 默认采用 Linear phase filters ，可以设置为 Low latency filters
-  void setLowLatencyFilter(bool on);
-  // 设置 Dynamic Range Enhancer
-  void setDRE(bool on);
 }

@@ -78,6 +78,8 @@ struct __attribute__((packed)) ServerControlAudioPacket
   AudioCodec codec;
   AudioMode mode;
   AudioGain gain;
+  bool lowLatency; // PCM1822 MD0:低延迟滤波器(仅96kHz及以下生效)
+  bool dre;        // PCM1822 MD1:动态范围增强DRE(仅48kHz及以下生效)
 };
 
 // WIFI传输包

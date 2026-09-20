@@ -1246,7 +1246,8 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
           audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
                              config::status.audio.bit, config::status.audio.codec,
                              config::status.audio.mode,
-                             config::status.audio.gain);
+                             config::status.audio.gain,
+                             config::status.audio.lowLatency, config::status.audio.dre);
           codecInfoPending = true;
         }
       }
@@ -1282,20 +1283,30 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
       src->rate = AUDIO_RATE_48000;
       src->bit = AUDIO_BIT_16;
     }
+    // PCM1822硬件能力收敛:DRE仅48kHz及以下,低延迟滤波器仅96kHz及以下(双保险,接收端UI已联动置灰)
+    if (src->rate > AUDIO_RATE_48000)
+      src->dre = false;
+    if (src->rate > AUDIO_RATE_96000)
+      src->lowLatency = false;
+    // 输入增强选项经MD0/MD1引脚生效,必须在编码器重启时应用(芯片要求时钟前设置),视为格式变更
     if (config::status.audio.channel != src->channel ||
         config::status.audio.rate != src->rate ||
-        config::status.audio.bit != src->bit || config::status.audio.codec != src->codec)
+        config::status.audio.bit != src->bit || config::status.audio.codec != src->codec ||
+        config::status.audio.lowLatency != src->lowLatency || config::status.audio.dre != src->dre)
     {
       if (audio::encoder::isOn())
       {
         audio::encoder::on(src->channel, src->rate, src->bit, src->codec,
-                           config::status.audio.mode, config::status.audio.gain);
+                           config::status.audio.mode, config::status.audio.gain,
+                           src->lowLatency, src->dre);
         codecInfoPending = true;
       }
       config::status.audio.channel = src->channel;
       config::status.audio.rate = src->rate;
       config::status.audio.bit = src->bit;
       config::status.audio.codec = src->codec;
+      config::status.audio.lowLatency = src->lowLatency;
+      config::status.audio.dre = src->dre;
     }
     // 音频模式改变
     if (config::status.audio.mode != src->mode)
@@ -1321,7 +1332,8 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
       {
         audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
                            config::status.audio.bit, config::status.audio.codec,
-                           config::status.audio.mode, config::status.audio.gain);
+                           config::status.audio.mode, config::status.audio.gain,
+                           config::status.audio.lowLatency, config::status.audio.dre);
         codecInfoPending = true;
       }
       else
