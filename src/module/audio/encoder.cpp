@@ -9,6 +9,8 @@
 #include "driver/i2s_std.h"
 #include "esp_ae_bit_cvt.h"
 #include "esp_ae_ch_cvt.h"
+#include "esp_alac_enc.h"
+#include "esp_opus_enc.h"
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 
@@ -55,6 +57,7 @@ static uint32_t *i2s_data2;
 static AudioChannel i2s_channel;
 static AudioRate i2s_rate;
 static AudioBit i2s_bit;
+static AudioCodec i2s_codec;
 static AudioMode i2s_mode;
 static AudioGain i2s_gain;
 
@@ -62,6 +65,12 @@ static AudioGain i2s_gain;
 static i2s_chan_handle_t i2s_rx_handle;
 static esp_ae_bit_cvt_handle_t bit_cvt_handle = NULL;
 static esp_ae_ch_cvt_handle_t ch_cvt_handle = NULL;
+static void *codec_handle = nullptr;
+static uint8_t *codec_output_data = nullptr;
+static uint32_t codec_input_size = 0;
+static uint32_t codec_output_size = 0;
+static AudioCodecInfo codec_info = {};
+static uint32_t codec_info_revision = 0;
 // 音频任务会持续使用I2S和效果器句柄，控制任务重配时必须等待当前帧处理完成，
 // 否则关闭句柄会与esp_ae_*_process并发并触发use-after-free。
 static SemaphoreHandle_t encoder_mutex = NULL;
@@ -70,6 +79,128 @@ static SemaphoreHandle_t encoder_mutex = NULL;
 static std::atomic_uint32_t encoder_control_waiters{0};
 
 static volatile bool powerOn = false;
+
+static void closeCodecLocked()
+{
+  if (codec_handle != nullptr)
+  {
+    if (i2s_codec == AUDIO_CODEC_ALAC)
+      esp_alac_enc_close(codec_handle);
+    else if (i2s_codec == AUDIO_CODEC_OPUS)
+      esp_opus_enc_close(codec_handle);
+    codec_handle = nullptr;
+  }
+  codec_input_size = 0;
+  codec_output_size = 0;
+}
+
+static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, AudioChannel channel)
+{
+  closeCodecLocked();
+  memset(&codec_info, 0, sizeof(codec_info));
+  codec_info.codec = codec;
+  codec_info.rate = rate;
+  codec_info.bit = bit;
+  codec_info.channel = channel;
+  i2s_codec = codec;
+
+  if (!audio_codec_supported(codec, rate, bit, channel))
+    return false;
+  if (codec == AUDIO_CODEC_NONE)
+  {
+    ++codec_info_revision;
+    return true;
+  }
+
+  esp_audio_err_t result = ESP_AUDIO_ERR_FAIL;
+  int input_size = 0;
+  int output_size = 0;
+  if (codec == AUDIO_CODEC_ALAC)
+  {
+    esp_alac_enc_config_t cfg = ESP_ALAC_ENC_CONFIG_DEFAULT();
+    cfg.sample_rate = static_cast<int>(rate);
+    cfg.channel = static_cast<uint8_t>(channel);
+    cfg.bits_per_sample = static_cast<uint8_t>(bit);
+    cfg.fast_mode = true;
+    cfg.frame_samples = static_cast<int>(rate) * AUDIO_ENCODER_POLLING_CYCLE / 1000;
+    result = esp_alac_enc_open(&cfg, sizeof(cfg), &codec_handle);
+    if (result == ESP_AUDIO_ERR_OK)
+      result = esp_alac_enc_get_frame_size(codec_handle, &input_size, &output_size);
+  }
+  else
+  {
+    esp_opus_enc_config_t cfg = ESP_OPUS_ENC_CONFIG_DEFAULT();
+    cfg.sample_rate = static_cast<int>(rate);
+    cfg.channel = static_cast<int>(channel);
+    cfg.bits_per_sample = static_cast<int>(bit);
+    cfg.bitrate = ESP_OPUS_BITRATE_AUTO;
+    cfg.frame_duration = ESP_OPUS_ENC_FRAME_DURATION_5_MS;
+    cfg.application_mode = ESP_OPUS_ENC_APPLICATION_LOWDELAY;
+    cfg.complexity = 0;
+    cfg.enable_fec = false;
+    cfg.enable_dtx = false;
+    cfg.enable_vbr = true;
+    result = esp_opus_enc_open(&cfg, sizeof(cfg), &codec_handle);
+    if (result == ESP_AUDIO_ERR_OK)
+      result = esp_opus_enc_get_frame_size(codec_handle, &input_size, &output_size);
+  }
+  const uint32_t expected_input = static_cast<uint32_t>(rate) * static_cast<uint32_t>(bit) *
+                                  static_cast<uint32_t>(channel) * AUDIO_ENCODER_POLLING_CYCLE / 8000U;
+  if (result != ESP_AUDIO_ERR_OK || input_size != static_cast<int>(expected_input) || output_size <= 0 ||
+      output_size > AUDIO_TRANSPORT_MAX_DATA_SIZE)
+  {
+    LOGGER_WARN("Audio codec open failed: codec=%u err=%d in=%d expected=%lu out=%d.",
+                static_cast<unsigned int>(codec), static_cast<int>(result), input_size,
+                static_cast<unsigned long>(expected_input), output_size);
+    closeCodecLocked();
+    return false;
+  }
+  codec_input_size = static_cast<uint32_t>(input_size);
+  codec_output_size = static_cast<uint32_t>(output_size);
+
+  if (codec == AUDIO_CODEC_ALAC)
+  {
+    esp_audio_enc_info_t info = {};
+    if (esp_alac_enc_get_info(codec_handle, &info) != ESP_AUDIO_ERR_OK ||
+        info.spec_info_len > AUDIO_CODEC_SPEC_INFO_MAX_SIZE)
+    {
+      closeCodecLocked();
+      return false;
+    }
+    codec_info.spec_info_size = static_cast<uint8_t>(info.spec_info_len);
+    if (info.spec_info_len > 0)
+      memcpy(codec_info.spec_info, info.codec_spec_info, info.spec_info_len);
+  }
+  ++codec_info_revision;
+  LOGGER_INFO("Audio codec opened: codec=%u pcm=%lu encoded_max=%lu spec=%u.",
+              static_cast<unsigned int>(codec), static_cast<unsigned long>(codec_input_size),
+              static_cast<unsigned long>(codec_output_size), codec_info.spec_info_size);
+  return true;
+}
+
+static bool encodeFrame(const uint8_t *pcm, uint32_t pcm_size, const uint8_t *&encoded,
+                        uint32_t &encoded_size)
+{
+  if (i2s_codec == AUDIO_CODEC_NONE)
+  {
+    encoded = pcm;
+    encoded_size = pcm_size;
+    return true;
+  }
+  if (codec_handle == nullptr || pcm_size != codec_input_size || codec_output_data == nullptr)
+    return false;
+  esp_audio_enc_in_frame_t input = {const_cast<uint8_t *>(pcm), pcm_size};
+  esp_audio_enc_out_frame_t output = {codec_output_data, codec_output_size, 0, 0};
+  const esp_audio_err_t result = i2s_codec == AUDIO_CODEC_ALAC
+                                     ? esp_alac_enc_process(codec_handle, &input, &output)
+                                     : esp_opus_enc_process(codec_handle, &input, &output);
+  if (result != ESP_AUDIO_ERR_OK || output.encoded_bytes == 0 ||
+      output.encoded_bytes > AUDIO_TRANSPORT_MAX_DATA_SIZE)
+    return false;
+  encoded = codec_output_data;
+  encoded_size = output.encoded_bytes;
+  return true;
+}
 
 // 当前实际生效增益(dB):命令值由i2s_gain保存,自动/峰值减少算法动态下调时同步更新,
 // 供状态包上报给接收端(rf任务读,int8_t原子读取)
@@ -270,6 +401,49 @@ static uint32_t getPcmPeak(const uint8_t *pcm, size_t size, AudioBit bit)
 }
 #endif
 
+static int32_t readPcmSample(const uint8_t *pcm, AudioBit bit)
+{
+  if (bit == AUDIO_BIT_16)
+    return static_cast<int16_t>(static_cast<uint16_t>(pcm[0]) |
+                                (static_cast<uint16_t>(pcm[1]) << 8));
+  if (bit == AUDIO_BIT_24)
+  {
+    int32_t value = static_cast<int32_t>(pcm[0]) | (static_cast<int32_t>(pcm[1]) << 8) |
+                    (static_cast<int32_t>(pcm[2]) << 16);
+    return (value & 0x00800000) != 0 ? value | static_cast<int32_t>(0xFF000000) : value;
+  }
+  return static_cast<int32_t>(static_cast<uint32_t>(pcm[0]) |
+                              (static_cast<uint32_t>(pcm[1]) << 8) |
+                              (static_cast<uint32_t>(pcm[2]) << 16) |
+                              (static_cast<uint32_t>(pcm[3]) << 24));
+}
+
+static void getPcmPeaks(const uint8_t *pcm, size_t size, AudioBit bit, AudioChannel channel,
+                        uint32_t &peak_l, uint32_t &peak_r)
+{
+  peak_l = 0;
+  peak_r = 0;
+  const size_t bytes_per_sample = static_cast<size_t>(bit) / 8;
+  const size_t channels = static_cast<size_t>(channel);
+  const size_t frame_bytes = bytes_per_sample * channels;
+  for (size_t offset = 0; frame_bytes > 0 && offset + frame_bytes <= size; offset += frame_bytes)
+  {
+    const int64_t left = readPcmSample(pcm + offset, bit);
+    const uint32_t left_magnitude = static_cast<uint32_t>(left < 0 ? -left : left);
+    if (left_magnitude > peak_l)
+      peak_l = left_magnitude;
+    if (channel == AUDIO_CHANNEL_STEREO)
+    {
+      const int64_t right = readPcmSample(pcm + offset + bytes_per_sample, bit);
+      const uint32_t right_magnitude = static_cast<uint32_t>(right < 0 ? -right : right);
+      if (right_magnitude > peak_r)
+        peak_r = right_magnitude;
+    }
+  }
+  if (channel == AUDIO_CHANNEL_SINGLE)
+    peak_r = peak_l;
+}
+
 static float dBFromV(float v)
 {
   return 20.0f * log10f(v);
@@ -279,12 +453,12 @@ static float dBFromV(float v)
 // 取代esp_ae_alc:该库对正增益执行峰值跟踪AGC,且输入低于约-70dBFS时
 // 无论增益设多少都会被内置噪声门压成静音(麦克风原始电平约-72dBFS恰在门限之下),
 // 故自实现纯增益,门限语义由上方AGC_NOISE_GATE显式控制。
-// PCM1822有效精度24位,float乘法(24位尾数)不损失有效数据;
+// PCM1822以32位PCM采集；使用double执行增益，避免float的24位尾数截断低位。
 // 饱和限幅防止大增益下int32溢出回绕。
 static void applyGain(const uint32_t *input, uint32_t *output, size_t sample_num, float gain_db)
 {
   const size_t total = sample_num * AUDIO_ENCODER_CHANNEL;
-  const float gain_linear = pow10f(gain_db / 20.0f);
+  const double gain_linear = pow(10.0, static_cast<double>(gain_db) / 20.0);
   if (gain_linear >= 0.999f && gain_linear <= 1.001f)
   {
     if (input != output)
@@ -295,7 +469,7 @@ static void applyGain(const uint32_t *input, uint32_t *output, size_t sample_num
   }
   for (size_t i = 0; i < total; i++)
   {
-    const float scaled = static_cast<float>(static_cast<int32_t>(input[i])) * gain_linear;
+    const double scaled = static_cast<double>(static_cast<int32_t>(input[i])) * gain_linear;
     if (scaled >= 2147483648.0f)
     {
       output[i] = static_cast<uint32_t>(INT32_MAX);
@@ -560,6 +734,21 @@ static void audioHandle(void *arg)
         }
         // 送到缓冲里面 (写完后再发布, 避免发送任务读到写了一半的数据)
         const uint8_t *output_data = reinterpret_cast<const uint8_t *>(in_data1 ? i2s_data1 : i2s_data2);
+        uint32_t peak_l = 0;
+        uint32_t peak_r = 0;
+        getPcmPeaks(output_data, size, i2s_bit, i2s_channel, peak_l, peak_r);
+        const uint8_t *transport_data = nullptr;
+        uint32_t transport_size = 0;
+        if (!encodeFrame(output_data, static_cast<uint32_t>(size), transport_data, transport_size))
+        {
+          LOGGER_WARN("Audio codec encode failed: codec=%u pcm=%u.",
+                      static_cast<unsigned int>(i2s_codec), static_cast<unsigned int>(size));
+#ifdef BUILD_DEBUG
+          process_errors++;
+#endif
+          encoderTaskGive();
+          continue;
+        }
 #ifdef BUILD_DEBUG
         // 输出峰值是诊断量，每约16帧抽样一次即可。
         if ((frames_read & 0x0FU) == 1U)
@@ -570,11 +759,19 @@ static void audioHandle(void *arg)
             output_peak = frame_output_peak;
           }
         }
-        bytes_sent += size;
+        bytes_sent += transport_size;
 #endif
-        data = audio::buffer::getWritePointer(size);
-        memcpy(data, output_data, size);
-        audio::buffer::commitWrite();
+        data = audio::buffer::getWritePointer(transport_size, static_cast<uint16_t>(size), i2s_codec,
+                                              peak_l, peak_r);
+        if (data != nullptr)
+        {
+          memcpy(data, transport_data, transport_size);
+          audio::buffer::commitWrite();
+        }
+        else
+        {
+          LOGGER_WARN("Audio transport frame too large: %lu.", static_cast<unsigned long>(transport_size));
+        }
 #ifdef BUILD_DEBUG
         const uint32_t process_us = micros() - process_start_us;
         if (process_us > process_max_us)
@@ -652,6 +849,7 @@ static void audioHandle(void *arg)
 static void encoderOffLocked(bool log_stopped)
 {
   powerOn = false;
+  closeCodecLocked();
   if (ch_cvt_handle != NULL)
   {
     esp_ae_ch_cvt_close(ch_cvt_handle);
@@ -689,6 +887,13 @@ void audio::encoder::setup()
   }
   i2s_data1 = (uint32_t *)heap_caps_malloc(AUDIO_ENCODER_RATE / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
   i2s_data2 = (uint32_t *)heap_caps_malloc(AUDIO_ENCODER_RATE / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
+  codec_output_data = static_cast<uint8_t *>(
+      heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (i2s_data1 == nullptr || i2s_data2 == nullptr || codec_output_data == nullptr)
+  {
+    LOGGER_ERROR("Audio Encoder buffer allocation failed.");
+    return;
+  }
   pinMode(AUDIO_ENCODER_MD0, OUTPUT);
   pinMode(AUDIO_ENCODER_MD1, OUTPUT);
   digitalWrite(AUDIO_ENCODER_MD0, HIGH);
@@ -704,7 +909,8 @@ void audio::encoder::setup()
   LOGGER_INFO("Audio Encoder is started!");
 }
 
-void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioMode mode, AudioGain gain)
+void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec,
+                        AudioMode mode, AudioGain gain)
 {
   if (encoder_mutex == NULL || !encoderControlTake())
   {
@@ -725,6 +931,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
   i2s_channel = channel;
   i2s_rate = rate;
   i2s_bit = bit;
+  i2s_codec = codec;
   i2s_mode = mode;
   i2s_gain = gain;
   encoderGain = gain;
@@ -813,10 +1020,18 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
       return;
     }
   }
+  if (!openCodecLocked(codec, rate, bit, channel))
+  {
+    LOGGER_WARN("Audio Encoder cannot configure codec %u.", static_cast<unsigned int>(codec));
+    encoderOffLocked(false);
+    encoderControlGive();
+    return;
+  }
   powerOn = true;
-  LOGGER_INFO("Audio Encoder is on: %luHz/%ubit/%uch mode=%u gain=%d.", static_cast<unsigned long>(i2s_rate),
+  LOGGER_INFO("Audio Encoder is on: %luHz/%ubit/%uch codec=%u mode=%u gain=%d.", static_cast<unsigned long>(i2s_rate),
               static_cast<unsigned int>(i2s_bit), static_cast<unsigned int>(i2s_channel),
-              static_cast<unsigned int>(i2s_mode), static_cast<int>(i2s_gain));
+              static_cast<unsigned int>(i2s_codec), static_cast<unsigned int>(i2s_mode),
+              static_cast<int>(i2s_gain));
   encoderControlGive();
 }
 
@@ -868,6 +1083,16 @@ AudioGain audio::encoder::getGain()
 {
   // 单字节状态读取不等待音频热路径，避免RF状态包发送被互斥锁阻塞。
   return encoderGain;
+}
+
+bool audio::encoder::getCodecInfo(AudioCodecInfo &info, uint32_t &revision)
+{
+  if (encoder_mutex == nullptr || !encoderControlTake())
+    return false;
+  info = codec_info;
+  revision = codec_info_revision;
+  encoderControlGive();
+  return revision != 0;
 }
 
 void audio::encoder::setLowLatencyFilter(bool on)

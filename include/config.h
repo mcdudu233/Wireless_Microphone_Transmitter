@@ -6,7 +6,7 @@
 #define CONFIG_NAME "config"
 #define CONFIG_DATA_NAME "config"
 #define CONFIG_VERSION_NAME "version"
-#define CONFIG_VERSION_VALUE 0x0101 // 前两位大版本号 后两位小版本号（V1.1）
+#define CONFIG_VERSION_VALUE 0x0102 // 前两位大版本号 后两位小版本号（V1.2）
 
 // USB bcdDevice 用的 BCD 编码版本号，由 CONFIG_VERSION_VALUE 自动派生（大/小版本均限 0~99）
 // 修改版本号时只需修改 CONFIG_VERSION_VALUE，请勿单独改动此处
@@ -27,9 +27,9 @@
 #define TASK_POWER_STACK 3072
 
 #define TASK_AUDIO_ENCODER_CORE 1
-#define TASK_AUDIO_ENCODER_PERIOD 4 // 这里必须和编码器轮询周期一样！
+#define TASK_AUDIO_ENCODER_PERIOD 5 // 这里必须和编码器轮询周期一样！
 #define TASK_AUDIO_ENCODER_PRIORITY 5
-#define TASK_AUDIO_ENCODER_STACK 3072
+#define TASK_AUDIO_ENCODER_STACK 40960
 #define TASK_AUDIO_ENCODER_DEBUG_STACK 4096
 
 #define TASK_TUSB_CORE 1
@@ -93,6 +93,27 @@ enum AudioBit : uint8_t
   AUDIO_BIT_32 = 32
 };
 
+// 无线音频压缩方式
+enum AudioCodec : uint8_t
+{
+  AUDIO_CODEC_NONE = 0,
+  AUDIO_CODEC_ALAC = 1,
+  AUDIO_CODEC_OPUS = 2
+};
+
+inline constexpr bool audio_codec_supported(AudioCodec codec, AudioRate rate, AudioBit bit,
+                                            AudioChannel channel)
+{
+  const bool valid_channel = channel == AUDIO_CHANNEL_SINGLE || channel == AUDIO_CHANNEL_STEREO;
+  const bool valid_rate = rate == AUDIO_RATE_48000 || rate == AUDIO_RATE_96000 || rate == AUDIO_RATE_192000;
+  const bool valid_bit = bit == AUDIO_BIT_16 || bit == AUDIO_BIT_24 || bit == AUDIO_BIT_32;
+  if (!valid_channel || !valid_rate || !valid_bit)
+    return false;
+  if (codec == AUDIO_CODEC_NONE || codec == AUDIO_CODEC_ALAC)
+    return true;
+  return codec == AUDIO_CODEC_OPUS && rate == AUDIO_RATE_48000 && bit == AUDIO_BIT_16;
+}
+
 // 音频模式
 enum AudioMode : uint8_t
 {
@@ -129,6 +150,7 @@ namespace config
       AudioChannel channel = AUDIO_CHANNEL_SINGLE;
       AudioRate rate = AUDIO_RATE_48000;
       AudioBit bit = AUDIO_BIT_16;
+      AudioCodec codec = AUDIO_CODEC_NONE;
       AudioMode mode = AUDIO_MODE_AUTO;
       AudioGain gain = 0;
     } audio;

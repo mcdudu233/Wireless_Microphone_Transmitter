@@ -11,13 +11,22 @@ static bool data_present = false; // 已有已提交帧(区分空缓冲与序号
 static AudioTxBufferDebugStats wifi_debug_stats = {};
 #endif
 
-uint8_t *audio::buffer::getWritePointer(uint32_t packet_size)
+uint8_t *audio::buffer::getWritePointer(uint32_t packet_size, uint16_t pcm_size, AudioCodec codec,
+                                        uint32_t peak_l, uint32_t peak_r)
 {
+  if (packet_size == 0 || packet_size > AUDIO_TRANSPORT_MAX_DATA_SIZE)
+  {
+    return nullptr;
+  }
   // 写入空闲槽位但暂不推进指针(此时包对读取端不可见),
   // 配合commitWrite发布完整数据, 避免发送任务读到写了一半的包(撕裂包产生杂音)
   AudioData *buffer = &data[data_pointer];
   buffer->num = data_number;
   buffer->size = packet_size;
+  buffer->pcm_size = pcm_size;
+  buffer->codec = codec;
+  buffer->peak_l = peak_l;
+  buffer->peak_r = peak_r;
   return buffer->data;
 }
 
@@ -85,7 +94,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf ***buffers)
 #endif
   if (wifiStarted)
   {
-    // RF每1ms轮询、音频每4ms产出一帧；pending<=0只是正常等待，不是缓冲覆盖。
+    // RF每1ms轮询、音频每5ms产出一帧；pending<=0只是正常等待，不是缓冲覆盖。
     if (pending <= 0)
     {
       return 0;
@@ -174,8 +183,13 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf ***buffers)
       }
       packet->type = PACKET_TYPE_WIFI_AUDIO;
       packet->packet.audioDataWiFi.size = part_size;
+      packet->packet.audioDataWiFi.frame_size = static_cast<uint16_t>(audio->size);
+      packet->packet.audioDataWiFi.pcm_size = audio->pcm_size;
       packet->packet.audioDataWiFi.number = audio->num;
       packet->packet.audioDataWiFi.part = part;
+      packet->packet.audioDataWiFi.codec = audio->codec;
+      packet->packet.audioDataWiFi.peak_l = audio->peak_l;
+      packet->packet.audioDataWiFi.peak_r = audio->peak_r;
       memcpy(packet->packet.audioDataWiFi.data, audio->data + PACKET_WIFI_AUDIO_DATA_MAX_SIZE * part, part_size);
     }
 #ifdef BUILD_DEBUG
@@ -268,8 +282,13 @@ bool audio::buffer::getBLEPacket(Packet &packet)
   }
   packet.type = PACKET_TYPE_BLE_AUDIO;
   packet.packet.audioDataBLE.size = part_size;
+  packet.packet.audioDataBLE.frame_size = static_cast<uint16_t>(audio->size);
+  packet.packet.audioDataBLE.pcm_size = audio->pcm_size;
   packet.packet.audioDataBLE.number = bleSendNumber;
   packet.packet.audioDataBLE.part = bleSendPart;
+  packet.packet.audioDataBLE.codec = audio->codec;
+  packet.packet.audioDataBLE.peak_l = audio->peak_l;
+  packet.packet.audioDataBLE.peak_r = audio->peak_r;
   memcpy(packet.packet.audioDataBLE.data, audio->data + PACKET_BLE_AUDIO_DATA_MAX_SIZE * bleSendPart, part_size);
   return true;
 }

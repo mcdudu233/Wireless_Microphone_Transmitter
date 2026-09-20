@@ -3,6 +3,8 @@ dependencies:
     version: ^0.21.0~1
   espressif/esp_audio_effects:
     version: ^1.4.2
+  espressif/esp_audio_codec:
+    version: ^2.6.2
 description: Import for dependencies.
 targets:
 - esp32s3

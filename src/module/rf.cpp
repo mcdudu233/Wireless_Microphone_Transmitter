@@ -38,6 +38,7 @@ static bool socketIsOpen = false;
 static netconn *socketSendInstance = NULL;
 static netconn *socketReceiveInstance = NULL;
 static ip_addr_t socketDestination;
+static volatile bool codecInfoPending = true;
 
 #ifdef BUILD_DEBUG
 struct RfDebugSnapshot
@@ -1227,6 +1228,7 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
         return false;
       }
       config::status.rf.mode = src->mode;
+      codecInfoPending = true;
       // BLE与WiFi LR固定48000Hz/16bit/单声道，切换后立即收敛本地格式，
       // 否则在收到接收端下一条音频配置前,编码器仍会按旧格式(如WIFI时代的192kHz)推送
       if (rf_mode_locks_audio(src->mode) &&
@@ -1242,8 +1244,10 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
         if (audio::encoder::isOn())
         {
           audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
-                             config::status.audio.bit, config::status.audio.mode,
+                             config::status.audio.bit, config::status.audio.codec,
+                             config::status.audio.mode,
                              config::status.audio.gain);
+          codecInfoPending = true;
         }
       }
     }
@@ -1259,6 +1263,13 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     }
     LOGGER_INFO("RF get audio control.");
     ServerControlAudioPacket *src = &packet->packet.serverControlAudio;
+    if (!audio_codec_supported(src->codec, src->rate, src->bit, src->channel))
+    {
+      LOGGER_WARN("RF rejected unsupported codec=%u for %luHz/%ubit/%uch.",
+                  static_cast<unsigned int>(src->codec), static_cast<unsigned long>(src->rate),
+                  static_cast<unsigned int>(src->bit), static_cast<unsigned int>(src->channel));
+      return false;
+    }
     // BLE与WiFi LR仅支持固定音频格式；自动模式由接收器按链路质量下发有效格式。
     if (rf_mode_locks_audio(config::status.rf.mode) &&
         (src->channel != AUDIO_CHANNEL_SINGLE || src->rate != AUDIO_RATE_48000 || src->bit != AUDIO_BIT_16))
@@ -1273,15 +1284,18 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     }
     if (config::status.audio.channel != src->channel ||
         config::status.audio.rate != src->rate ||
-        config::status.audio.bit != src->bit)
+        config::status.audio.bit != src->bit || config::status.audio.codec != src->codec)
     {
       if (audio::encoder::isOn())
       {
-        audio::encoder::on(src->channel, src->rate, src->bit, config::status.audio.mode, config::status.audio.gain);
+        audio::encoder::on(src->channel, src->rate, src->bit, src->codec,
+                           config::status.audio.mode, config::status.audio.gain);
+        codecInfoPending = true;
       }
       config::status.audio.channel = src->channel;
       config::status.audio.rate = src->rate;
       config::status.audio.bit = src->bit;
+      config::status.audio.codec = src->codec;
     }
     // 音频模式改变
     if (config::status.audio.mode != src->mode)
@@ -1305,7 +1319,10 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     {
       if (src->start)
       {
-        audio::encoder::on(config::status.audio.channel, config::status.audio.rate, config::status.audio.bit, config::status.audio.mode, config::status.audio.gain);
+        audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
+                           config::status.audio.bit, config::status.audio.codec,
+                           config::status.audio.mode, config::status.audio.gain);
+        codecInfoPending = true;
       }
       else
       {
@@ -1336,9 +1353,13 @@ static void rf_handle(void *arg)
   // 状态包使用固定小缓冲，避免RF热路径malloc；用真实毫秒计时而非任务轮数。
   static uint8_t bleStatusStorage[PACKET_CLIENT_STATUS_SIZE];
   Packet *bleStatusPacket = reinterpret_cast<Packet *>(bleStatusStorage);
+  static uint8_t bleCodecStorage[PACKET_CLIENT_CODEC_INFO_SIZE];
+  Packet *bleCodecPacket = reinterpret_cast<Packet *>(bleCodecStorage);
   uint32_t bleStatusTime = millis();
+  uint32_t bleCodecTime = 0;
   uint32_t bleRetrySince = 0;
   uint32_t wifiStatusTime = millis();
+  uint32_t wifiCodecTime = 0;
 #ifdef BUILD_DEBUG
   uint32_t wifiReportTime = millis();
   uint32_t wifiSendOk = 0;
@@ -1382,7 +1403,24 @@ static void rf_handle(void *arg)
         /* 发送(通道暂挂期间跳过,等COC_TX_UNSTALLED通知后再投递,避免EBUSY风暴) */
         if (!bleState.busy && !bleState.recovery_pending)
         {
-          if (now - bleStatusTime >= RF_CLIENT_STATUS_PERIOD)
+          if (audio::encoder::isOn() &&
+              (codecInfoPending || now - bleCodecTime >= RF_CLIENT_STATUS_PERIOD))
+          {
+            uint32_t revision = 0;
+            AudioCodecInfo info = {};
+            if (audio::encoder::getCodecInfo(info, revision))
+            {
+              bleCodecPacket->type = PACKET_TYPE_CLIENT_CODEC_INFO;
+              bleCodecPacket->packet.clientCodecInfo.info = info;
+              if (ble_send(bleCodecStorage, PACKET_CLIENT_CODEC_INFO_SIZE))
+              {
+                codecInfoPending = false;
+                bleCodecTime = now;
+                bleRetrySince = 0;
+              }
+            }
+          }
+          else if (now - bleStatusTime >= RF_CLIENT_STATUS_PERIOD)
           {
             // 每轮最多向CoC投递一个SDU。状态包优先一轮，下一毫秒继续追赶音频，
             // 避免紧跟音频包再次ble_l2cap_send触发EBUSY(rc=15)。
@@ -1464,8 +1502,39 @@ static void rf_handle(void *arg)
       /* 处理 WIFI 模块 */
       if (wifi_is_connected())
       {
+        const uint32_t wifiNow = millis();
+        bool codecInfoSent = false;
+        if (audio::encoder::isOn() &&
+            (codecInfoPending || wifiNow - wifiCodecTime >= RF_CLIENT_STATUS_PERIOD))
+        {
+          AudioCodecInfo info = {};
+          uint32_t revision = 0;
+          if (audio::encoder::getCodecInfo(info, revision))
+          {
+            netbuf *codecBuf = netbuf_new();
+            if (codecBuf != nullptr)
+            {
+              Packet *codecPacket = static_cast<Packet *>(netbuf_alloc(codecBuf, PACKET_CLIENT_CODEC_INFO_SIZE));
+              if (codecPacket != nullptr)
+              {
+                codecPacket->type = PACKET_TYPE_CLIENT_CODEC_INFO;
+                codecPacket->packet.clientCodecInfo.info = info;
+                codecInfoSent = wifi_send(codecBuf);
+                if (codecInfoSent)
+                {
+                  codecInfoPending = false;
+                  wifiCodecTime = wifiNow;
+                }
+              }
+              else
+              {
+                netbuf_delete(codecBuf);
+              }
+            }
+          }
+        }
         /* 发送 */
-        if (config::status.audio.start)
+        if (!codecInfoSent && config::status.audio.start)
         {
           uint8_t size = audio::buffer::getWiFiPacketFront(&wifiSendBuffer);
 #ifdef BUILD_DEBUG
@@ -1514,7 +1583,6 @@ static void rf_handle(void *arg)
             wifiSendBuffer = NULL;
           }
         }
-        const uint32_t wifiNow = millis();
         if (wifiNow - wifiStatusTime >= RF_CLIENT_STATUS_PERIOD)
         {
           // 发送状态包

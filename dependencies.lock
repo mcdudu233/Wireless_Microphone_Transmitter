@@ -133,6 +133,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.6.8
+  espressif/esp_audio_codec:
+    component_hash: a5b9275af74247e3ce536d16a7080e4d77207a185b63e1bea368eb4d57176c2b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.6.2
   espressif/esp_audio_effects:
     component_hash: 3cee4f73b50425d3e0f339849196cc238d6666abb38d84a57ca4ecc3149e0fa4
     dependencies:
@@ -530,6 +540,7 @@ direct_dependencies:
 - espressif/esp-sr
 - espressif/esp-zboss-lib
 - espressif/esp-zigbee-lib
+- espressif/esp_audio_codec
 - espressif/esp_audio_effects
 - espressif/esp_diag_data_store
 - espressif/esp_diagnostics
@@ -544,6 +555,6 @@ direct_dependencies:
 - espressif/tinyusb
 - idf
 - joltwallet/littlefs
-manifest_hash: 94d7dcc80036371556a70546f097737f58f131e1bfbe6159ce8e2190203fcf09
+manifest_hash: 79805406d5885002367bac86901f99de5a3bdcffcc72246c93699e76103f8ef7
 target: esp32s3
 version: 2.0.0

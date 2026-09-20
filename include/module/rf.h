@@ -35,6 +35,22 @@ enum PacketClientStatus : uint8_t
   PACKET_CLIENT_STATUS_OK = 0,
   PACKET_CLIENT_STATUS_ERROR_UNKNOW = 255,
 };
+
+#define AUDIO_CODEC_SPEC_INFO_MAX_SIZE 32
+struct __attribute__((packed)) AudioCodecInfo
+{
+  AudioCodec codec;
+  AudioChannel channel;
+  AudioRate rate;
+  AudioBit bit;
+  uint8_t spec_info_size;
+  uint8_t spec_info[AUDIO_CODEC_SPEC_INFO_MAX_SIZE];
+};
+#define PACKET_CLIENT_CODEC_INFO_SIZE (sizeof(uint8_t) + sizeof(ClientCodecInfoPacket))
+struct __attribute__((packed)) ClientCodecInfoPacket
+{
+  AudioCodecInfo info;
+};
 struct __attribute__((packed)) ClientStatusPacket
 {
   PacketClientStatus status;
@@ -59,6 +75,7 @@ struct __attribute__((packed)) ServerControlAudioPacket
   AudioChannel channel;
   AudioRate rate;
   AudioBit bit;
+  AudioCodec codec;
   AudioMode mode;
   AudioGain gain;
 };
@@ -69,8 +86,13 @@ struct __attribute__((packed)) ServerControlAudioPacket
 struct __attribute__((packed)) WiFiAudioPacket
 {
   uint16_t size;
+  uint16_t frame_size;
+  uint16_t pcm_size;
   uint32_t number;
   uint8_t part;
+  AudioCodec codec;
+  uint32_t peak_l;
+  uint32_t peak_r;
   uint8_t data[PACKET_WIFI_AUDIO_DATA_MAX_SIZE];
 };
 
@@ -80,8 +102,13 @@ struct __attribute__((packed)) WiFiAudioPacket
 struct __attribute__((packed)) BLEAudioPacket
 {
   uint16_t size;
+  uint16_t frame_size;
+  uint16_t pcm_size;
   uint32_t number;
   uint8_t part;
+  AudioCodec codec;
+  uint32_t peak_l;
+  uint32_t peak_r;
   uint8_t data[PACKET_BLE_AUDIO_DATA_MAX_SIZE];
 };
 
@@ -95,6 +122,7 @@ enum PacketType : uint8_t
   PACKET_TYPE_CLIENT_STATUS = 4,
   PACKET_TYPE_SERVER_CONTROL_RF = 5,
   PACKET_TYPE_SERVER_CONTROL_AUDIO = 6,
+  PACKET_TYPE_CLIENT_CODEC_INFO = 7,
 };
 struct __attribute__((packed)) Packet
 {
@@ -106,6 +134,7 @@ struct __attribute__((packed)) Packet
     BLEAudioPacket audioDataBLE;
     // 状态配置包
     ClientStatusPacket clientStatus;
+    ClientCodecInfoPacket clientCodecInfo;
     ServerControlRFPacket serverControlRF;
     ServerControlAudioPacket serverControlAudio;
   } packet;
