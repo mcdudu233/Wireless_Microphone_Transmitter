@@ -47,11 +47,28 @@
 enum RFMode : uint8_t
 {
   RF_MODE_BLE = 1,
-  RF_MODE_WIFI = 2
+  RF_MODE_WIFI = 2,
+  RF_MODE_WIFI_LR = 3,
+  RF_MODE_AUTO = 4
 };
 
+inline constexpr bool rf_mode_uses_wifi(RFMode mode)
+{
+  return mode == RF_MODE_WIFI || mode == RF_MODE_WIFI_LR || mode == RF_MODE_AUTO;
+}
+
+inline constexpr bool rf_mode_uses_lr(RFMode mode)
+{
+  return mode == RF_MODE_WIFI_LR || mode == RF_MODE_AUTO;
+}
+
+inline constexpr bool rf_mode_locks_audio(RFMode mode)
+{
+  return mode == RF_MODE_BLE || mode == RF_MODE_WIFI_LR;
+}
+
 // 射频文本
-typedef char RFText[16];
+typedef char RFText[32];
 
 // 音频声道
 enum AudioChannel : uint8_t

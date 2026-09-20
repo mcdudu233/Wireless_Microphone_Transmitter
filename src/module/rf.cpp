@@ -384,7 +384,7 @@ static void wifi_close()
   LOGGER_INFO("WiFi is shutdown.");
 }
 
-static bool wifi_open(const char *ssid, const char *password)
+static bool wifi_open(const char *ssid, const char *password, RFMode mode)
 {
   if (wifiIsOpen)
   {
@@ -473,6 +473,15 @@ static bool wifi_open(const char *ssid, const char *password)
     wifi_close();
     return false;
   }
+  const uint8_t protocols = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N |
+                            (rf_mode_uses_lr(mode) ? WIFI_PROTOCOL_LR : 0);
+  err = esp_wifi_set_protocol(WIFI_IF_STA, protocols);
+  if (err != ESP_OK)
+  {
+    LOGGER_ERROR("WiFi esp_wifi_set_protocol failed! Reason=%s", esp_err_to_name(err));
+    wifi_close();
+    return false;
+  }
   err = esp_wifi_start();
   if (err != ESP_OK)
   {
@@ -506,7 +515,7 @@ static bool wifi_open(const char *ssid, const char *password)
   else
   {
     wifi_close();
-    LOGGER_WARN("WiFi started failed! Can't connect to %s (%s)!", ssid, password);
+    LOGGER_WARN("WiFi started failed! Can't connect to SSID %s.", ssid);
     return false;
   }
 }
@@ -1129,21 +1138,15 @@ static void ble_recover_stalled_audio(const char *reason, uint32_t elapsed)
 // 打开指定射频模式(模式切换与切换失败回退共用)
 static bool rf_open_mode(RFMode mode)
 {
-  switch (mode)
-  {
-  case RF_MODE_BLE:
+  if (mode == RF_MODE_BLE)
   {
     return ble_open();
   }
-  case RF_MODE_WIFI:
+  if (rf_mode_uses_wifi(mode))
   {
-    return wifi_open(config::status.rf.ssid, config::status.rf.password);
+    return wifi_open(config::status.rf.ssid, config::status.rf.password, mode);
   }
-  default:
-  {
-    return false;
-  }
-  }
+  return false;
 }
 
 // 解析数据包
@@ -1173,6 +1176,11 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     }
     LOGGER_INFO("RF get config control.");
     ServerControlRFPacket *src = &packet->packet.serverControlRF;
+    if (src->mode != RF_MODE_BLE && !rf_mode_uses_wifi(src->mode))
+    {
+      LOGGER_WARN("RF rejected invalid mode %u.", static_cast<unsigned int>(src->mode));
+      return false;
+    }
     // 复制 SSID 和 密码
     if (strcmp(config::status.rf.ssid, src->ssid) != 0)
     {
@@ -1187,27 +1195,22 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     {
       const RFMode oldMode = config::status.rf.mode;
       // 先关闭原来的射频
-      switch (oldMode)
-      {
-      case RF_MODE_BLE:
+      if (oldMode == RF_MODE_BLE)
       {
         if (!ble_close())
         {
           LOGGER_WARN("RF switch aborted, BLE close failed.");
           return false; // 旧协议栈仍在运行,保持原模式
         }
-        break;
       }
-      case RF_MODE_WIFI:
+      else if (rf_mode_uses_wifi(oldMode))
       {
         // wifi_close内部保证完整清理(容忍个别步骤出错),这里不再因清理告警中止切换
         wifi_close();
-        break;
       }
-      default:
+      else
       {
         return false;
-      }
       }
       // 再开启新的射频模式
       if (!rf_open_mode(src->mode))
@@ -1224,14 +1227,15 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
         return false;
       }
       config::status.rf.mode = src->mode;
-      // 切到BLE后立即收敛本地音频格式:BLE带宽仅支持48000Hz/16bit/单声道,
+      // BLE与WiFi LR固定48000Hz/16bit/单声道，切换后立即收敛本地格式，
       // 否则在收到接收端下一条音频配置前,编码器仍会按旧格式(如WIFI时代的192kHz)推送
-      if (src->mode == RF_MODE_BLE &&
+      if (rf_mode_locks_audio(src->mode) &&
           (config::status.audio.channel != AUDIO_CHANNEL_SINGLE ||
            config::status.audio.rate != AUDIO_RATE_48000 ||
            config::status.audio.bit != AUDIO_BIT_16))
       {
-        LOGGER_INFO("BLE mode fixes audio format to 48000Hz/16bit/mono.");
+        LOGGER_INFO("RF mode %u fixes audio format to 48000Hz/16bit/mono.",
+                    static_cast<unsigned int>(src->mode));
         config::status.audio.channel = AUDIO_CHANNEL_SINGLE;
         config::status.audio.rate = AUDIO_RATE_48000;
         config::status.audio.bit = AUDIO_BIT_16;
@@ -1253,13 +1257,14 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     {
       return false;
     }
-    LOGGER_INFO("BLE get audio control.");
+    LOGGER_INFO("RF get audio control.");
     ServerControlAudioPacket *src = &packet->packet.serverControlAudio;
-    // BLE带宽仅支持48000Hz/16bit/单声道,收到更高格式时收敛(未来支持立体声)
-    if (config::status.rf.mode == RF_MODE_BLE &&
+    // BLE与WiFi LR仅支持固定音频格式；自动模式由接收器按链路质量下发有效格式。
+    if (rf_mode_locks_audio(config::status.rf.mode) &&
         (src->channel != AUDIO_CHANNEL_SINGLE || src->rate != AUDIO_RATE_48000 || src->bit != AUDIO_BIT_16))
     {
-      LOGGER_WARN("BLE mode only supports 48000Hz/16bit/mono, clamped from %luHz/%ubit/%uch.",
+      LOGGER_WARN("RF mode %u only supports 48000Hz/16bit/mono, clamped from %luHz/%ubit/%uch.",
+                  static_cast<unsigned int>(config::status.rf.mode),
                   static_cast<unsigned long>(src->rate), static_cast<unsigned int>(src->bit),
                   static_cast<unsigned int>(src->channel));
       src->channel = AUDIO_CHANNEL_SINGLE;
@@ -1453,6 +1458,8 @@ static void rf_handle(void *arg)
       break;
     }
     case RF_MODE_WIFI:
+    case RF_MODE_WIFI_LR:
+    case RF_MODE_AUTO:
     {
       /* 处理 WIFI 模块 */
       if (wifi_is_connected())
@@ -1559,7 +1566,7 @@ static void rf_handle(void *arg)
       AudioTxBufferDebugStats bufferStats = {};
       audio::buffer::getWiFiDebugStats(bufferStats);
       wifi_ap_record_t apInfo = {};
-      const int32_t rssi = (config::status.rf.mode == RF_MODE_WIFI && wifi_is_connected() &&
+      const int32_t rssi = (rf_mode_uses_wifi(config::status.rf.mode) && wifi_is_connected() &&
                             esp_wifi_sta_get_ap_info(&apInfo) == ESP_OK)
                                ? apInfo.rssi
                                : 0;
