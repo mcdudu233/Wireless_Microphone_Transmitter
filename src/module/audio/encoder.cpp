@@ -896,7 +896,8 @@ void audio::encoder::setup()
   }
   pinMode(AUDIO_ENCODER_MD0, OUTPUT);
   pinMode(AUDIO_ENCODER_MD1, OUTPUT);
-  digitalWrite(AUDIO_ENCODER_MD0, HIGH);
+  // 默认关闭低延迟模式 保证音质
+  digitalWrite(AUDIO_ENCODER_MD0, LOW);
   digitalWrite(AUDIO_ENCODER_MD1, LOW);
   xTaskCreatePinnedToCore(audioHandle, "audio_encoder_handle", TASK_AUDIO_ENCODER_STACK, NULL, TASK_AUDIO_ENCODER_PRIORITY, NULL, TASK_AUDIO_ENCODER_CORE);
 #ifdef BUILD_DEBUG
