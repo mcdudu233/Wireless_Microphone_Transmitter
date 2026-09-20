@@ -23,10 +23,6 @@ namespace power
 {
   void setup();
 
-  // 内核复位
-  void core_restart();
-  // CPU复位
-  void cpu_restart();
   // 深度睡眠
   void deepSleep(bool withLight = true);
 

@@ -27,11 +27,14 @@ static bool wifiIsOpen = false;
 static bool wifiIsClosing = false;
 static bool netifInitialized = false;
 static bool eventLoopInitialized = false;
-static uint8_t wifiRetryTime = 0;
+static bool wifiDriverInitialized = false;
+static bool wifiDriverStarted = false;
+static bool wifiEventHandlerRegistered = false;
+static bool wifiIPHandlerRegistered = false;
+static uint32_t wifiRetryTime = 0;
 static uint32_t wifiIP;
 static uint32_t wifiGatewayIP;
-static esp_netif_t *wifiNetIF;
-static EventGroupHandle_t wifiEventGroup;
+static esp_netif_t *wifiNetIF = nullptr;
 static esp_event_handler_instance_t wifiHandleInstance1;
 static esp_event_handler_instance_t wifiHandleInstance2;
 static bool socketIsOpen = false;
@@ -39,6 +42,25 @@ static netconn *socketSendInstance = NULL;
 static netconn *socketReceiveInstance = NULL;
 static ip_addr_t socketDestination;
 static volatile bool codecInfoPending = true;
+
+enum class WifiLinkState : uint8_t
+{
+  OFF,
+  STARTING,
+  CONNECTING,
+  WAITING_RETRY,
+  OPENING_SOCKET,
+  CONNECTED,
+  STOPPING,
+};
+
+static portMUX_TYPE wifiStateMux = portMUX_INITIALIZER_UNLOCKED;
+static WifiLinkState wifiLinkState = WifiLinkState::OFF;
+static bool wifiSocketClosePending = false;
+static uint32_t wifiReconnectAt = 0;
+static bool rfRecoveryPending = false;
+static RFMode rfRecoveryMode = RF_MODE_BLE;
+static uint32_t rfRecoveryAt = 0;
 
 #ifdef BUILD_DEBUG
 struct RfDebugSnapshot
@@ -111,7 +133,45 @@ static void rfDebugHandle(void *arg)
 
 static bool wifi_is_connected()
 {
-  return (wifiIsOpen && socketIsOpen);
+  bool connected;
+  portENTER_CRITICAL(&wifiStateMux);
+  connected = wifiIsOpen && !wifiIsClosing && wifiLinkState == WifiLinkState::CONNECTED;
+  portEXIT_CRITICAL(&wifiStateMux);
+  return connected;
+}
+
+static uint32_t wifi_retry_delay(uint32_t retry)
+{
+  uint32_t delay = WIFI_RECONNECT_INITIAL_DELAY;
+  uint32_t shifts = retry > 0 ? retry - 1 : 0;
+  while (shifts-- > 0 && delay < WIFI_RECONNECT_MAX_DELAY)
+  {
+    delay *= 2;
+    if (delay > WIFI_RECONNECT_MAX_DELAY)
+    {
+      delay = WIFI_RECONNECT_MAX_DELAY;
+    }
+  }
+  return delay;
+}
+
+static uint32_t wifi_schedule_reconnect()
+{
+  uint32_t delay = 0;
+  portENTER_CRITICAL(&wifiStateMux);
+  if (wifiIsOpen && !wifiIsClosing)
+  {
+    if (wifiRetryTime < UINT32_MAX)
+    {
+      wifiRetryTime++;
+    }
+    delay = wifi_retry_delay(wifiRetryTime);
+    wifiSocketClosePending = true;
+    wifiReconnectAt = millis() + delay;
+    wifiLinkState = WifiLinkState::WAITING_RETRY;
+  }
+  portEXIT_CRITICAL(&wifiStateMux);
+  return delay;
 }
 
 // 发送数据 需要 netbuf_new
@@ -152,27 +212,28 @@ static bool wifi_receive(netbuf **buf)
 
 static bool wifi_socket_close()
 {
-  if (socketIsOpen)
+  const bool hadSocket = socketIsOpen || socketSendInstance != NULL || socketReceiveInstance != NULL;
+  socketIsOpen = false;
+  if (socketSendInstance != NULL)
   {
-    socketIsOpen = false;
-    if (socketSendInstance != NULL)
-    {
-      netconn_delete(socketSendInstance);
-      socketSendInstance = NULL;
-    }
-    if (socketReceiveInstance != NULL)
-    {
-      netconn_delete(socketReceiveInstance);
-      socketReceiveInstance = NULL;
-    }
+    netconn_delete(socketSendInstance);
+    socketSendInstance = NULL;
   }
-  LOGGER_INFO("WiFi Socket is shutdown.");
+  if (socketReceiveInstance != NULL)
+  {
+    netconn_delete(socketReceiveInstance);
+    socketReceiveInstance = NULL;
+  }
+  if (hadSocket)
+  {
+    LOGGER_INFO("WiFi Socket is shutdown.");
+  }
   return true;
 }
 
 static bool wifi_socket_open(uint32_t localIP, uint32_t destIP)
 {
-  if (socketIsOpen)
+  if (socketIsOpen || socketSendInstance != NULL || socketReceiveInstance != NULL)
   {
     wifi_socket_close();
   }
@@ -188,6 +249,7 @@ static bool wifi_socket_open(uint32_t localIP, uint32_t destIP)
   if (socketReceiveInstance == NULL)
   {
     netconn_delete(socketSendInstance);
+    socketSendInstance = NULL;
     LOGGER_WARN("WiFi Socket unable to create!");
     return false;
   }
@@ -226,6 +288,88 @@ static bool wifi_socket_open(uint32_t localIP, uint32_t destIP)
   return true;
 }
 
+// WiFi事件回调只更新状态，socket生命周期和退避重连统一由RF任务处理，
+// 避免事件任务与音频发送同时删除netconn导致use-after-free。
+static void wifi_service()
+{
+  bool closeSocket = false;
+  bool reconnect = false;
+  bool openSocket = false;
+  uint32_t localIP = 0;
+  uint32_t gatewayIP = 0;
+  const uint32_t now = millis();
+
+  portENTER_CRITICAL(&wifiStateMux);
+  if (wifiSocketClosePending)
+  {
+    wifiSocketClosePending = false;
+    closeSocket = true;
+  }
+  if (wifiIsOpen && !wifiIsClosing)
+  {
+    if (wifiLinkState == WifiLinkState::WAITING_RETRY &&
+        static_cast<int32_t>(now - wifiReconnectAt) >= 0)
+    {
+      wifiLinkState = WifiLinkState::CONNECTING;
+      reconnect = true;
+    }
+    else if (wifiLinkState == WifiLinkState::OPENING_SOCKET &&
+             static_cast<int32_t>(now - wifiReconnectAt) >= 0)
+    {
+      // 预先延后下次尝试，防止socket创建失败时每1ms重试。
+      wifiReconnectAt = now + WIFI_SOCKET_RETRY_DELAY;
+      localIP = wifiIP;
+      gatewayIP = wifiGatewayIP;
+      openSocket = true;
+    }
+  }
+  portEXIT_CRITICAL(&wifiStateMux);
+
+  if (closeSocket)
+  {
+    wifi_socket_close();
+  }
+
+  if (reconnect)
+  {
+    const esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK)
+    {
+      const uint32_t delay = wifi_schedule_reconnect();
+      LOGGER_WARN("WiFi reconnect request failed: %s; retry in %lums.",
+                  esp_err_to_name(err), static_cast<unsigned long>(delay));
+    }
+  }
+
+  if (openSocket)
+  {
+    const bool opened = wifi_socket_open(localIP, gatewayIP);
+    portENTER_CRITICAL(&wifiStateMux);
+    if (wifiIsOpen && !wifiIsClosing && wifiLinkState == WifiLinkState::OPENING_SOCKET)
+    {
+      if (opened)
+      {
+        wifiRetryTime = 0;
+        wifiLinkState = WifiLinkState::CONNECTED;
+      }
+      else
+      {
+        wifiReconnectAt = millis() + WIFI_SOCKET_RETRY_DELAY;
+      }
+    }
+    portEXIT_CRITICAL(&wifiStateMux);
+    if (opened)
+    {
+      codecInfoPending = true;
+      LOGGER_INFO("WiFi link is ready for local IP %d.%d.%d.%d, gateway IP %d.%d.%d.%d.",
+                  ((uint8_t *)&localIP)[0], ((uint8_t *)&localIP)[1],
+                  ((uint8_t *)&localIP)[2], ((uint8_t *)&localIP)[3],
+                  ((uint8_t *)&gatewayIP)[0], ((uint8_t *)&gatewayIP)[1],
+                  ((uint8_t *)&gatewayIP)[2], ((uint8_t *)&gatewayIP)[3]);
+    }
+  }
+}
+
 static void wifi_close();
 static bool ble_open();
 
@@ -238,62 +382,41 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     // STA 启动事件
     case WIFI_EVENT_STA_START:
     {
-      // 开始连接
-      wifiRetryTime = 0;
-      esp_wifi_connect();
-      LOGGER_INFO("WiFi is starting to connect.");
+      portENTER_CRITICAL(&wifiStateMux);
+      if (wifiIsOpen && !wifiIsClosing)
+      {
+        wifiRetryTime = 0;
+        wifiReconnectAt = millis();
+        wifiLinkState = WifiLinkState::WAITING_RETRY;
+      }
+      portEXIT_CRITICAL(&wifiStateMux);
+      LOGGER_INFO("WiFi is ready to connect.");
       break;
     }
 
     // STA 连接成功事件
     case WIFI_EVENT_STA_CONNECTED:
     {
+      LOGGER_INFO("WiFi is associated with AP, waiting for IP.");
       break;
     }
 
     // STA 断开连接事件
     case WIFI_EVENT_STA_DISCONNECTED:
     {
-      // 关闭流程中忽略事件:回调可能在事件任务中仍在执行,
-      // 而事件组即将被释放,此时访问会造成内存破坏
-      if (wifiIsClosing)
+      // 关闭流程中忽略事件，其余断链统一进入退避重连。
+      bool shouldReconnect = false;
+      portENTER_CRITICAL(&wifiStateMux);
+      shouldReconnect = wifiIsOpen && !wifiIsClosing;
+      portEXIT_CRITICAL(&wifiStateMux);
+      if (shouldReconnect)
       {
-        break;
-      }
-      if (wifiIsOpen)
-      {
-        // 断开连接了
-        LOGGER_WARN("WiFi is disconnected from AP.");
-        // 断开 socket
-        if (socketIsOpen)
-        {
-          wifi_socket_close();
-        }
-        if (wifiRetryTime < WIFI_RETRY)
-        {
-          esp_wifi_connect();
-          wifiRetryTime++;
-          LOGGER_WARN("WiFi %dst try to reconnect to the AP.", wifiRetryTime);
-        }
-        else
-        {
-          power::core_restart();
-        }
-      }
-      else
-      {
-        // 正在连接 没连上
-        if (wifiRetryTime < WIFI_RETRY)
-        {
-          esp_wifi_connect();
-          wifiRetryTime++;
-          LOGGER_WARN("WiFi %dst try to connect to the AP.", wifiRetryTime);
-        }
-        else
-        {
-          xEventGroupSetBits(wifiEventGroup, WIFI_FAIL_BIT);
-          LOGGER_WARN("WiFi connect to the AP fail!");
-        }
+        const wifi_event_sta_disconnected_t *disconnected =
+            static_cast<const wifi_event_sta_disconnected_t *>(event_data);
+        const uint32_t delay = wifi_schedule_reconnect();
+        LOGGER_WARN("WiFi disconnected from AP: reason=%u; reconnect in %lums.",
+                    disconnected != nullptr ? static_cast<unsigned int>(disconnected->reason) : 0,
+                    static_cast<unsigned long>(delay));
       }
       break;
     }
@@ -312,13 +435,17 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     case IP_EVENT_STA_GOT_IP:
     {
       ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-      wifiIP = event->ip_info.ip.addr;
-      wifiGatewayIP = event->ip_info.gw.addr;
-      if (wifiIsOpen && !socketIsOpen)
+      portENTER_CRITICAL(&wifiStateMux);
+      if (wifiIsOpen && !wifiIsClosing)
       {
-        wifi_socket_open(wifiIP, wifiGatewayIP);
+        wifiIP = event->ip_info.ip.addr;
+        wifiGatewayIP = event->ip_info.gw.addr;
+        wifiRetryTime = 0;
+        wifiSocketClosePending = true;
+        wifiReconnectAt = millis();
+        wifiLinkState = WifiLinkState::OPENING_SOCKET;
       }
-      xEventGroupSetBits(wifiEventGroup, WIFI_CONNECTED_BIT);
+      portEXIT_CRITICAL(&wifiStateMux);
       LOGGER_INFO("WiFi got IP:" IPSTR, IP2STR(&event->ip_info.ip));
       break;
     }
@@ -326,9 +453,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     // STA 丢失 IP 地址事件
     case IP_EVENT_STA_LOST_IP:
     {
-      wifi_socket_close();
-      wifiIP = 0;
-      wifiGatewayIP = 0;
+      portENTER_CRITICAL(&wifiStateMux);
+      if (wifiIsOpen && !wifiIsClosing)
+      {
+        wifiSocketClosePending = true;
+        wifiLinkState = WifiLinkState::CONNECTING;
+      }
+      portEXIT_CRITICAL(&wifiStateMux);
       LOGGER_INFO("WiFi lost IP.");
       break;
     }
@@ -343,46 +474,75 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
 
 static void wifi_close()
 {
-  if (wifiIsOpen)
-  {
-    // 标记关闭中:esp_wifi_stop会派发断开事件,注销前已在事件任务中
-    // 开始执行的回调借此标志跳过处理,避免访问即将释放的事件组
-    wifiIsClosing = true;
-    wifi_socket_close();
-    wifiIsOpen = false;
+  bool hadResources;
+  portENTER_CRITICAL(&wifiStateMux);
+  hadResources = wifiIsOpen || wifiDriverInitialized || wifiNetIF != nullptr;
+  wifiIsClosing = true;
+  wifiIsOpen = false;
+  wifiLinkState = WifiLinkState::STOPPING;
+  wifiSocketClosePending = false;
+  portEXIT_CRITICAL(&wifiStateMux);
 
-    // 先注销事件回调再停止WiFi:注销后esp_wifi_stop派发的事件不再进入回调
-    esp_err_t err;
+  wifi_socket_close();
+
+  // 先注销事件回调再停止WiFi，避免回调在清理期间重建连接状态。
+  esp_err_t err;
+  if (wifiEventHandlerRegistered)
+  {
     err = esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifiHandleInstance1);
     if (err != ESP_OK)
     {
       LOGGER_WARN("WiFi esp_event_handler_instance_unregister failed! Reason=%s", esp_err_to_name(err));
     }
+    wifiEventHandlerRegistered = false;
+  }
+  if (wifiIPHandlerRegistered)
+  {
     err = esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID, wifiHandleInstance2);
     if (err != ESP_OK)
     {
       LOGGER_WARN("WiFi esp_event_handler_instance_unregister failed! Reason=%s", esp_err_to_name(err));
     }
+    wifiIPHandlerRegistered = false;
+  }
 
-    // 逐步释放并容忍个别步骤出错,保证清理完整执行到底
+  // 逐步释放并容忍个别步骤出错，保证局部协议栈能独立恢复。
+  if (wifiDriverStarted)
+  {
     err = esp_wifi_stop();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED)
     {
       LOGGER_WARN("WiFi esp_wifi_stop failed! Reason=%s", esp_err_to_name(err));
     }
+    wifiDriverStarted = false;
+  }
+  if (wifiDriverInitialized)
+  {
     err = esp_wifi_deinit();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT)
     {
       LOGGER_WARN("WiFi esp_wifi_deinit failed! Reason=%s", esp_err_to_name(err));
     }
-    esp_netif_destroy(wifiNetIF);
-
-    // 事件组最后释放:此时所有可能使用它的回调均已注销
-    vEventGroupDelete(wifiEventGroup);
-    wifiEventGroup = nullptr;
-    wifiIsClosing = false;
+    wifiDriverInitialized = false;
   }
-  LOGGER_INFO("WiFi is shutdown.");
+  if (wifiNetIF != nullptr)
+  {
+    esp_netif_destroy(wifiNetIF);
+    wifiNetIF = nullptr;
+  }
+
+  portENTER_CRITICAL(&wifiStateMux);
+  wifiRetryTime = 0;
+  wifiIP = 0;
+  wifiGatewayIP = 0;
+  wifiReconnectAt = 0;
+  wifiLinkState = WifiLinkState::OFF;
+  wifiIsClosing = false;
+  portEXIT_CRITICAL(&wifiStateMux);
+  if (hadResources)
+  {
+    LOGGER_INFO("WiFi is shutdown.");
+  }
 }
 
 static bool wifi_open(const char *ssid, const char *password, RFMode mode)
@@ -390,13 +550,6 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
   if (wifiIsOpen)
   {
     wifi_close();
-  }
-
-  wifiEventGroup = xEventGroupCreate();
-  if (wifiEventGroup == nullptr)
-  {
-    LOGGER_ERROR("WiFi event group create failed!");
-    return false;
   }
 
   esp_err_t err;
@@ -407,8 +560,6 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
     {
       LOGGER_ERROR("WiFi esp_netif_init failed! Reason=%s", esp_err_to_name(err));
-      vEventGroupDelete(wifiEventGroup);
-      wifiEventGroup = nullptr;
       return false;
     }
     netifInitialized = true;
@@ -419,15 +570,16 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
     {
       LOGGER_ERROR("WiFi esp_event_loop_create_default failed! Reason=%s", esp_err_to_name(err));
-      vEventGroupDelete(wifiEventGroup);
-      wifiEventGroup = nullptr;
       return false;
     }
     eventLoopInitialized = true;
   }
   wifiNetIF = esp_netif_create_default_wifi_sta();
-  // 网络接口已创建,之后的失败路径统一走wifi_close()完整清理
-  wifiIsOpen = true;
+  if (wifiNetIF == nullptr)
+  {
+    LOGGER_ERROR("WiFi network interface creation failed!");
+    return false;
+  }
 
   // 初始化 WiFi
   static wifi_init_config_t wifi_init_config = WIFI_INIT_CONFIG_DEFAULT();
@@ -438,6 +590,7 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     wifi_close();
     return false;
   }
+  wifiDriverInitialized = true;
 
   // 注册事件
   err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &wifiHandleInstance1);
@@ -447,6 +600,7 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     wifi_close();
     return false;
   }
+  wifiEventHandlerRegistered = true;
   err = esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &wifiHandleInstance2);
   if (err != ESP_OK)
   {
@@ -454,11 +608,13 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     wifi_close();
     return false;
   }
+  wifiIPHandlerRegistered = true;
 
   // 启动 WiFi STA
   static wifi_config_t wifi_config;
-  strcpy((char *)wifi_config.sta.ssid, ssid);
-  strcpy((char *)wifi_config.sta.password, password);
+  memset(&wifi_config, 0, sizeof(wifi_config));
+  strlcpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid));
+  strlcpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password));
   wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
   err = esp_wifi_set_mode(WIFI_MODE_STA);
   if (err != ESP_OK)
@@ -483,6 +639,12 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     wifi_close();
     return false;
   }
+  portENTER_CRITICAL(&wifiStateMux);
+  wifiIsOpen = true;
+  wifiIsClosing = false;
+  wifiRetryTime = 0;
+  wifiLinkState = WifiLinkState::STARTING;
+  portEXIT_CRITICAL(&wifiStateMux);
   err = esp_wifi_start();
   if (err != ESP_OK)
   {
@@ -490,6 +652,7 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     wifi_close();
     return false;
   }
+  wifiDriverStarted = true;
 
   // 禁用STA省电模式: 默认的省电模式会让AP缓存数据按DTIM周期突发下发,
   // 接收端40ms的缓冲无法吸收这种抖动, 导致音频"一段一段"断续
@@ -499,26 +662,8 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     LOGGER_WARN("WiFi esp_wifi_set_ps failed! Reason=%s", esp_err_to_name(err));
   }
 
-  // 等待 WiFi 连接成功或者失败
-  EventBits_t bits = xEventGroupWaitBits(wifiEventGroup, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
-  if (bits & WIFI_CONNECTED_BIT)
-  {
-    LOGGER_INFO("WiFi is started for local IP %d.%d.%d.%d, gateway IP %d.%d.%d.%d.",
-                ((uint8_t *)&wifiIP)[0], ((uint8_t *)&wifiIP)[1], ((uint8_t *)&wifiIP)[2], ((uint8_t *)&wifiIP)[3],
-                ((uint8_t *)&wifiGatewayIP)[0], ((uint8_t *)&wifiGatewayIP)[1], ((uint8_t *)&wifiGatewayIP)[2], ((uint8_t *)&wifiGatewayIP)[3]);
-    if (!wifi_socket_open(wifiIP, wifiGatewayIP))
-    {
-      wifi_close();
-      return false;
-    }
-    return true;
-  }
-  else
-  {
-    wifi_close();
-    LOGGER_WARN("WiFi started failed! Can't connect to SSID %s.", ssid);
-    return false;
-  }
+  LOGGER_INFO("WiFi stack is started; connection will recover in background.");
+  return true;
 }
 /****************************/
 
@@ -864,9 +1009,13 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
   // 蓝牙广告停止事件
   case BLE_GAP_EVENT_ADV_COMPLETE:
   {
-    // 重新开始广告
-    ble_start_advertising();
-    LOGGER_INFO("BLE restart to advertising!");
+    bleIsAdvertising = false;
+    // 主动关闭协议栈时也会产生ADV_COMPLETE，不能在清理过程中重启广告。
+    if (!bleIsClosing && bleIsOpen)
+    {
+      ble_start_advertising();
+      LOGGER_INFO("BLE restart to advertising!");
+    }
     break;
   }
 
@@ -882,11 +1031,11 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
 static void ble_on_reset(int reason)
 {
   LOGGER_WARN("BLE reset, reason: %d", reason);
-  ble_stop_advertising();
+  bleIsAdvertising = false;
   bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
   bleChannel = NULL;
   ble_tx_reset_transport_state();
-  bleIsOpen = false;
+  // NimBLE会自行重新同步并调用ble_on_sync，保留打开状态以完成局部恢复。
 }
 
 // NimBLE 协议栈加载完成
@@ -1150,6 +1299,15 @@ static bool rf_open_mode(RFMode mode)
   return false;
 }
 
+static void rf_schedule_stack_recovery(RFMode mode)
+{
+  rfRecoveryMode = mode;
+  rfRecoveryAt = millis() + RF_STACK_RECOVERY_DELAY;
+  rfRecoveryPending = true;
+  LOGGER_WARN("RF mode %u will retry local stack recovery in %ums.",
+              static_cast<unsigned int>(mode), RF_STACK_RECOVERY_DELAY);
+}
+
 // 解析数据包
 static bool rf_receive_packet(const uint8_t *data, size_t len)
 {
@@ -1221,9 +1379,9 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
                     static_cast<unsigned int>(src->mode), static_cast<unsigned int>(oldMode));
         if (!rf_open_mode(oldMode))
         {
-          // 回退也失败:两个协议栈都不可用,重启恢复到默认BLE模式
-          LOGGER_ERROR("RF rollback failed, restarting to recover.");
-          power::core_restart();
+          // 回退也失败时保留主系统和诊断现场，由RF任务定时局部重建协议栈。
+          LOGGER_ERROR("RF rollback failed; keeping system alive for local recovery.");
+          rf_schedule_stack_recovery(oldMode);
         }
         return false;
       }
@@ -1388,6 +1546,25 @@ static void rf_handle(void *arg)
   while (true)
   {
     xTaskDelayUntil(&xLastWakeTime, xFrequency);
+
+    wifi_service();
+
+    if (rfRecoveryPending && static_cast<int32_t>(millis() - rfRecoveryAt) >= 0)
+    {
+      if (rf_open_mode(rfRecoveryMode))
+      {
+        rfRecoveryPending = false;
+        codecInfoPending = true;
+        LOGGER_INFO("RF mode %u local stack recovery succeeded.",
+                    static_cast<unsigned int>(rfRecoveryMode));
+      }
+      else
+      {
+        rfRecoveryAt = millis() + RF_STACK_RECOVERY_DELAY;
+        LOGGER_WARN("RF mode %u local stack recovery failed; retrying later.",
+                    static_cast<unsigned int>(rfRecoveryMode));
+      }
+    }
 
     // 判断当前射频模式
     switch (config::status.rf.mode)
@@ -1698,7 +1875,11 @@ void rf::setup()
     LOGGER_ERROR("BLE receive queue creation failed.");
     return;
   }
-  ble_open();
+  if (!ble_open())
+  {
+    LOGGER_ERROR("BLE stack startup failed; keeping system alive for local recovery.");
+    rf_schedule_stack_recovery(RF_MODE_BLE);
+  }
   // 启动发送接收线程
   xTaskCreatePinnedToCore(rf_handle, "rf_handle", TASK_RF_STACK, NULL, TASK_RF_PRIORITY, NULL, TASK_RF_CORE);
 #ifdef BUILD_DEBUG

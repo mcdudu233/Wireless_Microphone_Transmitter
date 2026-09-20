@@ -21,9 +21,10 @@
 #define BLE_RECEIVE_DATA_MAX 512
 // WiFi
 #define WIFI_DRIVER_TASK_STACK 5120 // 实测默认3584B仅余约352B，增加内部RAM余量防止深调用溢出
-#define WIFI_RETRY 5
-#define WIFI_CONNECTED_BIT BIT0
-#define WIFI_FAIL_BIT BIT1
+#define WIFI_RECONNECT_INITIAL_DELAY 500 // ms，断链后指数退避起始时间
+#define WIFI_RECONNECT_MAX_DELAY 5000    // ms，保持后台重连而不重启整机
+#define WIFI_SOCKET_RETRY_DELAY 1000     // ms，获取IP后创建本地socket失败的重试间隔
+#define RF_STACK_RECOVERY_DELAY 5000     // ms，协议栈初始化失败后局部重建间隔
 #define WIFI_IP_PROTOCOL 0xE9
 #define WIFI_NO_PORT 0
 #define WIFI_IP_HEAD_LEN 20

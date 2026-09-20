@@ -1,9 +1,46 @@
 #include "logger.h"
-#include "module/power.h"
-#include "module/led.h"
-#include "module/usb/usb_device_cdc.h"
 
-#include "cstdarg"
+#include "esp_system.h"
+
+static const char *reset_reason_name(esp_reset_reason_t reason)
+{
+  switch (reason)
+  {
+  case ESP_RST_POWERON:
+    return "power-on";
+  case ESP_RST_EXT:
+    return "external-pin";
+  case ESP_RST_SW:
+    return "software";
+  case ESP_RST_PANIC:
+    return "panic";
+  case ESP_RST_INT_WDT:
+    return "interrupt-watchdog";
+  case ESP_RST_TASK_WDT:
+    return "task-watchdog";
+  case ESP_RST_WDT:
+    return "watchdog";
+  case ESP_RST_DEEPSLEEP:
+    return "deep-sleep-wakeup";
+  case ESP_RST_BROWNOUT:
+    return "brownout";
+  case ESP_RST_SDIO:
+    return "sdio";
+  case ESP_RST_USB:
+    return "usb";
+  case ESP_RST_JTAG:
+    return "jtag";
+  case ESP_RST_EFUSE:
+    return "efuse";
+  case ESP_RST_PWR_GLITCH:
+    return "power-glitch";
+  case ESP_RST_CPU_LOCKUP:
+    return "cpu-lockup";
+  case ESP_RST_UNKNOWN:
+  default:
+    return "unknown";
+  }
+}
 
 void logger::setup()
 {
@@ -19,20 +56,6 @@ void logger::setup()
   // Log.begin(LOG_LEVEL_VERBOSE, &USBCDCSerial);
 
   LOGGER_INFO("Logger is started!");
-}
-
-void logger::error(char *str)
-{
-  // 程序遇到了严重错误 闪灯显示错误状态
-  uint8_t i = 0;
-  led::black();
-  while (i++ < 10)
-  {
-    led::rgb(255, 255, 0);
-    delay(250);
-    led::rgb(255, 0, 0);
-    delay(250);
-  }
-  // 闪灯后重启系统
-  power::core_restart();
+  const esp_reset_reason_t reason = esp_reset_reason();
+  LOGGER_INFO("Boot reset reason: %s (%d).", reset_reason_name(reason), static_cast<int>(reason));
 }

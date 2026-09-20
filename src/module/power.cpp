@@ -6,9 +6,6 @@
 
 #include "driver/rtc_io.h"
 #include "esp_sleep.h"
-#include "esp_system.h"
-#include "soc/soc.h"
-#include "soc/rtc_cntl_reg.h"
 
 static void power_handle(void *arg)
 {
@@ -363,16 +360,4 @@ double power::getBATPercent()
     percent = (vol - BATTERY_MIN) / (BATTERY_MAX - BATTERY_MIN);
   }
   return percent * 100.0;
-}
-
-// 内核复位
-void power::core_restart()
-{
-  REG_WRITE(RTC_CNTL_OPTIONS0_REG, RTC_CNTL_SW_SYS_RST);
-}
-
-// CPU复位
-void power::cpu_restart()
-{
-  esp_restart();
 }
