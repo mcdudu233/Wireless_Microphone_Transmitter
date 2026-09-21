@@ -11,7 +11,9 @@
 #include "esp_ae_ch_cvt.h"
 #include "esp_alac_enc.h"
 #include "esp_opus_enc.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 
 // I2S 参数
 static const i2s_chan_config_t i2s_chan_cfg = {
@@ -68,11 +70,43 @@ static i2s_chan_handle_t i2s_rx_handle;
 static esp_ae_bit_cvt_handle_t bit_cvt_handle = NULL;
 static esp_ae_ch_cvt_handle_t ch_cvt_handle = NULL;
 static void *codec_handle = nullptr;
+static void *secondary_codec_handle = nullptr;
 static uint8_t *codec_output_data = nullptr;
 static uint32_t codec_input_size = 0;
 static uint32_t codec_output_size = 0;
 static AudioCodecInfo codec_info = {};
 static uint32_t codec_info_revision = 0;
+
+// 高带宽ALAC采用两个独立编码实例交错处理连续帧。主任务在CPU1编码一帧，
+// 下一帧复制到PSRAM交给CPU0；随后按捕获顺序统一发布，线上协议与接收端均无需改变。
+struct DualCodecJob
+{
+  uint8_t *pcm;
+  uint8_t *encoded;
+  uint32_t pcm_size;
+  uint32_t encoded_size;
+  uint32_t peak_l;
+  uint32_t peak_r;
+  uint32_t process_us;
+  uint32_t stack_min_free;
+  bool success;
+};
+
+struct DualCodecResult
+{
+  uint32_t encoded_size;
+  uint32_t process_us;
+  uint32_t stack_min_free;
+  bool success;
+};
+
+static DualCodecJob dual_codec_job = {};
+static QueueHandle_t dual_codec_queue = nullptr;
+static QueueHandle_t dual_codec_done_queue = nullptr;
+static bool dual_worker_ready = false;
+static bool dual_codec_enabled = false;
+static bool dual_job_pending = false;
+static bool dual_offload_next = false;
 // 音频任务会持续使用I2S和效果器句柄，控制任务重配时必须等待当前帧处理完成，
 // 否则关闭句柄会与esp_ae_*_process并发并触发use-after-free。
 static SemaphoreHandle_t encoder_mutex = NULL;
@@ -82,8 +116,28 @@ static std::atomic_uint32_t encoder_control_waiters{0};
 
 static volatile bool powerOn = false;
 
+static bool finishDualCodecJobLocked(bool publish, DualCodecResult *result);
+
+static bool shouldUseDualCodec(AudioCodec codec, AudioRate rate, AudioBit bit, AudioChannel channel)
+{
+  if (codec != AUDIO_CODEC_ALAC)
+    return false;
+  const uint32_t frame_size = static_cast<uint32_t>(rate) * static_cast<uint32_t>(bit) *
+                              static_cast<uint32_t>(channel) * AUDIO_ENCODER_POLLING_CYCLE / 8000U;
+  // 96kHz/32bit/双声道(3840B/帧)实测单核稳定；更高带宽自动启用双实例。
+  return frame_size > 3840U;
+}
+
 static void closeCodecLocked()
 {
+  finishDualCodecJobLocked(false, nullptr);
+  dual_codec_enabled = false;
+  dual_offload_next = false;
+  if (secondary_codec_handle != nullptr)
+  {
+    esp_alac_enc_close(secondary_codec_handle);
+    secondary_codec_handle = nullptr;
+  }
   if (codec_handle != nullptr)
   {
     if (i2s_codec == AUDIO_CODEC_ALAC)
@@ -105,6 +159,8 @@ static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, Audi
   codec_info.bit = bit;
   codec_info.channel = channel;
   i2s_codec = codec;
+  dual_codec_enabled = false;
+  dual_offload_next = false;
 
   if (!audio_codec_supported(codec, rate, bit, channel))
     return false;
@@ -177,11 +233,58 @@ static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, Audi
     codec_info.spec_info_size = static_cast<uint8_t>(info.spec_info_len);
     if (info.spec_info_len > 0)
       memcpy(codec_info.spec_info, info.codec_spec_info, info.spec_info_len);
+
+    if (shouldUseDualCodec(codec, rate, bit, channel))
+    {
+      if (!dual_worker_ready)
+      {
+        LOGGER_WARN("Audio dual-core codec worker is unavailable.");
+        closeCodecLocked();
+        return false;
+      }
+      esp_alac_enc_config_t secondary_cfg = ESP_ALAC_ENC_CONFIG_DEFAULT();
+      secondary_cfg.sample_rate = static_cast<int>(rate);
+      secondary_cfg.channel = static_cast<uint8_t>(channel);
+      secondary_cfg.bits_per_sample = static_cast<uint8_t>(bit);
+      secondary_cfg.fast_mode = true;
+      secondary_cfg.frame_samples = static_cast<int>(rate) * AUDIO_ENCODER_POLLING_CYCLE / 1000;
+      int secondary_input_size = 0;
+      int secondary_output_size = 0;
+      esp_audio_enc_info_t secondary_info = {};
+      esp_audio_err_t secondary_result = esp_alac_enc_open(
+          &secondary_cfg, sizeof(secondary_cfg), &secondary_codec_handle);
+      if (secondary_result == ESP_AUDIO_ERR_OK)
+        secondary_result = esp_alac_enc_get_frame_size(
+            secondary_codec_handle, &secondary_input_size, &secondary_output_size);
+      if (secondary_result == ESP_AUDIO_ERR_OK)
+        secondary_result = esp_alac_enc_get_info(secondary_codec_handle, &secondary_info);
+      const bool matching_instance = secondary_result == ESP_AUDIO_ERR_OK &&
+                                     secondary_input_size == input_size &&
+                                     secondary_output_size == output_size &&
+                                     secondary_info.codec_spec_info != nullptr &&
+                                     secondary_info.spec_info_len == info.spec_info_len &&
+                                     memcmp(secondary_info.codec_spec_info, info.codec_spec_info,
+                                            info.spec_info_len) == 0;
+      if (!matching_instance)
+      {
+        LOGGER_WARN("Audio secondary ALAC codec mismatch: err=%d in=%d/%d out=%d/%d spec=%lu/%lu.",
+                    static_cast<int>(secondary_result), secondary_input_size, input_size,
+                    secondary_output_size, output_size,
+                    static_cast<unsigned long>(secondary_info.spec_info_len),
+                    static_cast<unsigned long>(info.spec_info_len));
+        closeCodecLocked();
+        return false;
+      }
+      xQueueReset(dual_codec_queue);
+      xQueueReset(dual_codec_done_queue);
+      dual_codec_enabled = true;
+    }
   }
   ++codec_info_revision;
-  LOGGER_INFO("Audio codec opened: codec=%u pcm=%lu encoded_max=%lu spec=%u.",
+  LOGGER_INFO("Audio codec opened: codec=%u pcm=%lu encoded_max=%lu spec=%u cores=%u.",
               static_cast<unsigned int>(codec), static_cast<unsigned long>(codec_input_size),
-              static_cast<unsigned long>(codec_output_size), codec_info.spec_info_size);
+              static_cast<unsigned long>(codec_output_size), codec_info.spec_info_size,
+              dual_codec_enabled ? 2U : 1U);
   return true;
 }
 
@@ -207,6 +310,91 @@ static bool encodeFrame(const uint8_t *pcm, uint32_t pcm_size, const uint8_t *&e
   encoded = codec_output_data;
   encoded_size = output.encoded_bytes;
   return true;
+}
+
+static void publishEncodedFrame(const uint8_t *encoded, uint32_t encoded_size, uint16_t pcm_size,
+                                uint32_t peak_l, uint32_t peak_r)
+{
+  uint8_t *data = audio::buffer::getWritePointer(encoded_size, pcm_size, i2s_codec, peak_l, peak_r);
+  if (data != nullptr)
+  {
+    memcpy(data, encoded, encoded_size);
+    audio::buffer::commitWrite();
+  }
+  else
+  {
+    LOGGER_WARN("Audio transport frame too large: %lu.", static_cast<unsigned long>(encoded_size));
+  }
+}
+
+static void dualCodecHandle(void *arg)
+{
+  (void)arg;
+  uint8_t token = 0;
+  while (true)
+  {
+    if (xQueueReceive(dual_codec_queue, &token, portMAX_DELAY) != pdTRUE)
+      continue;
+    const uint32_t started = micros();
+    esp_audio_enc_in_frame_t input = {dual_codec_job.pcm, dual_codec_job.pcm_size};
+    esp_audio_enc_out_frame_t output = {
+        dual_codec_job.encoded, AUDIO_TRANSPORT_MAX_DATA_SIZE, 0, 0};
+    const esp_audio_err_t result = secondary_codec_handle != nullptr
+                                       ? esp_alac_enc_process(secondary_codec_handle, &input, &output)
+                                       : ESP_AUDIO_ERR_INVALID_PARAMETER;
+    dual_codec_job.process_us = micros() - started;
+    dual_codec_job.stack_min_free = uxTaskGetStackHighWaterMark(nullptr);
+    dual_codec_job.encoded_size = output.encoded_bytes;
+    dual_codec_job.success = result == ESP_AUDIO_ERR_OK && output.encoded_bytes > 0 &&
+                             output.encoded_bytes <= AUDIO_TRANSPORT_MAX_DATA_SIZE;
+    xQueueSend(dual_codec_done_queue, &token, portMAX_DELAY);
+  }
+}
+
+static bool submitDualCodecJob(const uint8_t *pcm, uint32_t pcm_size,
+                               uint32_t peak_l, uint32_t peak_r)
+{
+  if (!dual_codec_enabled || dual_job_pending || pcm == nullptr || pcm_size != codec_input_size)
+    return false;
+  memcpy(dual_codec_job.pcm, pcm, pcm_size);
+  dual_codec_job.pcm_size = pcm_size;
+  dual_codec_job.encoded_size = 0;
+  dual_codec_job.peak_l = peak_l;
+  dual_codec_job.peak_r = peak_r;
+  dual_codec_job.process_us = 0;
+  dual_codec_job.stack_min_free = 0;
+  dual_codec_job.success = false;
+  const uint8_t token = 1;
+  if (xQueueSend(dual_codec_queue, &token, 0) != pdTRUE)
+    return false;
+  dual_job_pending = true;
+  return true;
+}
+
+static bool finishDualCodecJobLocked(bool publish, DualCodecResult *result)
+{
+  if (result != nullptr)
+    *result = {};
+  if (!dual_job_pending)
+    return true;
+  uint8_t token = 0;
+  if (xQueueReceive(dual_codec_done_queue, &token, portMAX_DELAY) != pdTRUE)
+    return false;
+  dual_job_pending = false;
+  if (result != nullptr)
+  {
+    result->encoded_size = dual_codec_job.encoded_size;
+    result->process_us = dual_codec_job.process_us;
+    result->stack_min_free = dual_codec_job.stack_min_free;
+    result->success = dual_codec_job.success;
+  }
+  if (publish && dual_codec_job.success)
+  {
+    publishEncodedFrame(dual_codec_job.encoded, dual_codec_job.encoded_size,
+                        static_cast<uint16_t>(dual_codec_job.pcm_size),
+                        dual_codec_job.peak_l, dual_codec_job.peak_r);
+  }
+  return dual_codec_job.success;
 }
 
 // 当前实际生效增益(dB):命令值由i2s_gain保存,自动/峰值减少算法动态下调时同步更新,
@@ -283,6 +471,7 @@ struct EncoderDebugSnapshot
   bool ready;
   bool on;
   uint8_t codec;
+  uint8_t cores;
   uint8_t mode;
   int8_t gain;
   int32_t auto_gain_tenths;
@@ -294,6 +483,9 @@ struct EncoderDebugSnapshot
   uint32_t clipped_samples;
   uint32_t output_peak;
   uint32_t frames_read;
+  uint32_t secondary_frames;
+  uint32_t secondary_max_us;
+  uint32_t secondary_stack_min_free;
   uint32_t pcm_bytes;
   uint32_t bytes_sent;
   uint32_t read_errors;
@@ -323,9 +515,10 @@ void audio::encoder::debug_log_snapshot()
                                                                       snapshot.pcm_bytes)
                                               : 0;
   const uint32_t saving_permille = encoded_ratio_permille < 1000U ? 1000U - encoded_ratio_permille : 0;
-  LOGGER_INFO("Audio capture on=%u codec=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu pcm_bytes=%lu encoded_bytes=%lu encoded_ratio=%lu.%lu%% saving=%lu.%lu%% read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
+  LOGGER_INFO("Audio capture on=%u codec=%u cores=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu secondary_frames=%lu secondary_max_us=%lu secondary_stack_min=%luB pcm_bytes=%lu encoded_bytes=%lu encoded_ratio=%lu.%lu%% saving=%lu.%lu%% read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
               snapshot.on ? 1U : 0U, static_cast<unsigned int>(snapshot.codec),
-              static_cast<unsigned int>(snapshot.mode), static_cast<int>(snapshot.gain),
+              static_cast<unsigned int>(snapshot.cores), static_cast<unsigned int>(snapshot.mode),
+              static_cast<int>(snapshot.gain),
               static_cast<long>(snapshot.auto_gain_tenths / 10),
               static_cast<long>(labs(snapshot.auto_gain_tenths % 10)),
               static_cast<unsigned long>(snapshot.left_peak), static_cast<unsigned long>(snapshot.right_peak),
@@ -334,7 +527,11 @@ void audio::encoder::debug_log_snapshot()
               static_cast<unsigned long>(snapshot.zero_permille % 10U),
               static_cast<unsigned long>(snapshot.clipped_samples),
               static_cast<unsigned long>(snapshot.output_peak),
-              static_cast<unsigned long>(snapshot.frames_read), static_cast<unsigned long>(snapshot.pcm_bytes),
+              static_cast<unsigned long>(snapshot.frames_read),
+              static_cast<unsigned long>(snapshot.secondary_frames),
+              static_cast<unsigned long>(snapshot.secondary_max_us),
+              static_cast<unsigned long>(snapshot.secondary_stack_min_free),
+              static_cast<unsigned long>(snapshot.pcm_bytes),
               static_cast<unsigned long>(snapshot.bytes_sent),
               static_cast<unsigned long>(encoded_ratio_permille / 10U),
               static_cast<unsigned long>(encoded_ratio_permille % 10U),
@@ -510,7 +707,6 @@ static void audioHandle(void *arg)
   size_t size;
   size_t bytes_read;
   size_t sample_num;
-  uint8_t *data;
   // 自动增益
   int32_t *auto_data;
   float auto_gain = 0;
@@ -524,6 +720,9 @@ static void audioHandle(void *arg)
   RawPcmStats raw_stats = {};
   uint32_t output_peak = 0;
   uint32_t frames_read = 0;
+  uint32_t secondary_frames = 0;
+  uint32_t secondary_max_us = 0;
+  uint32_t secondary_stack_min_free = UINT32_MAX;
   uint32_t pcm_bytes = 0;
   uint32_t bytes_sent = 0;
   uint32_t read_errors = 0;
@@ -751,18 +950,6 @@ static void audioHandle(void *arg)
         uint32_t peak_l = 0;
         uint32_t peak_r = 0;
         getPcmPeaks(output_data, size, i2s_bit, i2s_channel, peak_l, peak_r);
-        const uint8_t *transport_data = nullptr;
-        uint32_t transport_size = 0;
-        if (!encodeFrame(output_data, static_cast<uint32_t>(size), transport_data, transport_size))
-        {
-          LOGGER_WARN("Audio codec encode failed: codec=%u pcm=%u.",
-                      static_cast<unsigned int>(i2s_codec), static_cast<unsigned int>(size));
-#ifdef BUILD_DEBUG
-          process_errors++;
-#endif
-          encoderTaskGive();
-          continue;
-        }
 #ifdef BUILD_DEBUG
         // 输出峰值是诊断量，每约16帧抽样一次即可。
         if ((frames_read & 0x0FU) == 1U)
@@ -773,19 +960,65 @@ static void audioHandle(void *arg)
             output_peak = frame_output_peak;
           }
         }
-        pcm_bytes += static_cast<uint32_t>(size);
-        bytes_sent += transport_size;
 #endif
-        data = audio::buffer::getWritePointer(transport_size, static_cast<uint16_t>(size), i2s_codec,
-                                              peak_l, peak_r);
-        if (data != nullptr)
+
+        const bool offloaded = dual_codec_enabled && dual_offload_next &&
+                               submitDualCodecJob(output_data, static_cast<uint32_t>(size), peak_l, peak_r);
+        if (offloaded)
         {
-          memcpy(data, transport_data, transport_size);
-          audio::buffer::commitWrite();
+          dual_offload_next = false;
+#ifdef BUILD_DEBUG
+          pcm_bytes += static_cast<uint32_t>(size);
+#endif
         }
         else
         {
-          LOGGER_WARN("Audio transport frame too large: %lu.", static_cast<unsigned long>(transport_size));
+          const uint8_t *transport_data = nullptr;
+          uint32_t transport_size = 0;
+          if (!encodeFrame(output_data, static_cast<uint32_t>(size), transport_data, transport_size))
+          {
+            LOGGER_WARN("Audio codec encode failed: codec=%u pcm=%u.",
+                        static_cast<unsigned int>(i2s_codec), static_cast<unsigned int>(size));
+#ifdef BUILD_DEBUG
+            process_errors++;
+#endif
+            encoderTaskGive();
+            continue;
+          }
+
+          // 上一帧可能由CPU0完成；必须先发布它，再发布当前CPU1帧，保证帧序严格递增。
+          DualCodecResult dual_result = {};
+          if (dual_codec_enabled && dual_job_pending)
+          {
+            if (!finishDualCodecJobLocked(true, &dual_result))
+            {
+              LOGGER_WARN("Audio secondary ALAC encode failed: pcm=%lu process=%luus.",
+                          static_cast<unsigned long>(dual_codec_job.pcm_size),
+                          static_cast<unsigned long>(dual_result.process_us));
+#ifdef BUILD_DEBUG
+              process_errors++;
+#endif
+            }
+#ifdef BUILD_DEBUG
+            else
+            {
+              bytes_sent += dual_result.encoded_size;
+              secondary_frames++;
+            }
+            if (dual_result.process_us > secondary_max_us)
+              secondary_max_us = dual_result.process_us;
+            if (dual_result.stack_min_free < secondary_stack_min_free)
+              secondary_stack_min_free = dual_result.stack_min_free;
+            if (dual_result.process_us > process_max_us)
+              process_max_us = dual_result.process_us;
+#endif
+          }
+          publishEncodedFrame(transport_data, transport_size, static_cast<uint16_t>(size), peak_l, peak_r);
+          dual_offload_next = dual_codec_enabled;
+#ifdef BUILD_DEBUG
+          pcm_bytes += static_cast<uint32_t>(size);
+          bytes_sent += transport_size;
+#endif
         }
 #ifdef BUILD_DEBUG
         const uint32_t process_us = micros() - process_start_us;
@@ -825,6 +1058,7 @@ static void audioHandle(void *arg)
       snapshot.ready = true;
       snapshot.on = powerOn;
       snapshot.codec = static_cast<uint8_t>(i2s_codec);
+      snapshot.cores = dual_codec_enabled ? 2U : 1U;
       snapshot.mode = static_cast<uint8_t>(i2s_mode);
       snapshot.gain = static_cast<int8_t>(i2s_gain);
       snapshot.auto_gain_tenths = auto_gain_tenths;
@@ -836,6 +1070,11 @@ static void audioHandle(void *arg)
       snapshot.clipped_samples = raw_stats.clipped_samples;
       snapshot.output_peak = output_peak;
       snapshot.frames_read = frames_read;
+      snapshot.secondary_frames = secondary_frames;
+      snapshot.secondary_max_us = secondary_max_us;
+      snapshot.secondary_stack_min_free = secondary_stack_min_free == UINT32_MAX
+                                              ? 0
+                                              : secondary_stack_min_free;
       snapshot.pcm_bytes = pcm_bytes;
       snapshot.bytes_sent = bytes_sent;
       snapshot.read_errors = read_errors;
@@ -849,6 +1088,9 @@ static void audioHandle(void *arg)
       raw_stats = {};
       output_peak = 0;
       frames_read = 0;
+      secondary_frames = 0;
+      secondary_max_us = 0;
+      secondary_stack_min_free = UINT32_MAX;
       pcm_bytes = 0;
       bytes_sent = 0;
       read_errors = 0;
@@ -906,8 +1148,16 @@ void audio::encoder::setup()
   i2s_data1 = (uint32_t *)heap_caps_malloc(AUDIO_ENCODER_RATE / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
   i2s_data2 = (uint32_t *)heap_caps_malloc(AUDIO_ENCODER_RATE / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL, MALLOC_CAP_INTERNAL | MALLOC_CAP_32BIT);
   codec_output_data = static_cast<uint8_t *>(
-      heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-  if (i2s_data1 == nullptr || i2s_data2 == nullptr || codec_output_data == nullptr)
+      heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  dual_codec_job.pcm = static_cast<uint8_t *>(
+      heap_caps_malloc(AUDIO_BUFFER_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  dual_codec_job.encoded = static_cast<uint8_t *>(
+      heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  dual_codec_queue = xQueueCreate(1, sizeof(uint8_t));
+  dual_codec_done_queue = xQueueCreate(1, sizeof(uint8_t));
+  if (i2s_data1 == nullptr || i2s_data2 == nullptr || codec_output_data == nullptr ||
+      dual_codec_job.pcm == nullptr || dual_codec_job.encoded == nullptr ||
+      dual_codec_queue == nullptr || dual_codec_done_queue == nullptr)
   {
     LOGGER_ERROR("Audio Encoder buffer allocation failed.");
     return;
@@ -919,6 +1169,18 @@ void audio::encoder::setup()
   digitalWrite(AUDIO_ENCODER_MD1, LOW);
   i2s_low_latency = false;
   i2s_dre = false;
+  if (xTaskCreatePinnedToCoreWithCaps(dualCodecHandle, "audio_encoder_secondary",
+                                      TASK_AUDIO_ENCODER_SECONDARY_STACK, nullptr,
+                                      TASK_AUDIO_ENCODER_SECONDARY_PRIORITY, nullptr,
+                                      TASK_AUDIO_ENCODER_SECONDARY_CORE,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS)
+  {
+    dual_worker_ready = true;
+  }
+  else
+  {
+    LOGGER_WARN("Audio Encoder cannot create secondary codec task.");
+  }
   xTaskCreatePinnedToCore(audioHandle, "audio_encoder_handle", TASK_AUDIO_ENCODER_STACK, NULL, TASK_AUDIO_ENCODER_PRIORITY, NULL, TASK_AUDIO_ENCODER_CORE);
   LOGGER_INFO("Audio Encoder is started!");
 }
