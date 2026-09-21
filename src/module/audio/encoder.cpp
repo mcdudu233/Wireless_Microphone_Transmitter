@@ -98,6 +98,8 @@ struct DualCodecJob
 struct DualCodecResult
 {
   uint32_t encoded_size;
+  uint32_t peak_l;
+  uint32_t peak_r;
   uint32_t process_us;
   uint32_t stack_min_free;
   bool success;
@@ -121,6 +123,8 @@ static std::atomic_uint32_t encoder_control_waiters{0};
 static volatile bool powerOn = false;
 
 static bool finishDualCodecJobLocked(bool publish, DualCodecResult *result);
+static void getPcmPeaks(const uint8_t *pcm, size_t size, AudioBit bit, AudioChannel channel,
+                        uint32_t &peak_l, uint32_t &peak_r);
 
 static bool shouldUseDualCodec(AudioCodec codec, AudioRate rate, AudioBit bit, AudioChannel channel)
 {
@@ -340,6 +344,8 @@ static void dualCodecHandle(void *arg)
     if (xQueueReceive(dual_codec_queue, &token, portMAX_DELAY) != pdTRUE)
       continue;
     const uint32_t started = micros();
+    getPcmPeaks(dual_codec_job.pcm, dual_codec_job.pcm_size, i2s_bit, i2s_channel,
+                dual_codec_job.peak_l, dual_codec_job.peak_r);
     esp_audio_enc_in_frame_t input = {dual_codec_job.pcm, dual_codec_job.pcm_size};
     esp_audio_enc_out_frame_t output = {
         dual_codec_job.encoded, AUDIO_TRANSPORT_MAX_DATA_SIZE, 0, 0};
@@ -355,16 +361,15 @@ static void dualCodecHandle(void *arg)
   }
 }
 
-static bool submitDualCodecJob(const uint8_t *pcm, uint32_t pcm_size,
-                               uint32_t peak_l, uint32_t peak_r)
+static bool submitDualCodecJob(const uint8_t *pcm, uint32_t pcm_size)
 {
   if (!dual_codec_enabled || dual_job_pending || pcm == nullptr || pcm_size != codec_input_size)
     return false;
   memcpy(dual_codec_job.pcm, pcm, pcm_size);
   dual_codec_job.pcm_size = pcm_size;
   dual_codec_job.encoded_size = 0;
-  dual_codec_job.peak_l = peak_l;
-  dual_codec_job.peak_r = peak_r;
+  dual_codec_job.peak_l = 0;
+  dual_codec_job.peak_r = 0;
   dual_codec_job.process_us = 0;
   dual_codec_job.stack_min_free = 0;
   dual_codec_job.success = false;
@@ -388,6 +393,8 @@ static bool finishDualCodecJobLocked(bool publish, DualCodecResult *result)
   if (result != nullptr)
   {
     result->encoded_size = dual_codec_job.encoded_size;
+    result->peak_l = dual_codec_job.peak_l;
+    result->peak_r = dual_codec_job.peak_r;
     result->process_us = dual_codec_job.process_us;
     result->stack_min_free = dual_codec_job.stack_min_free;
     result->success = dual_codec_job.success;
@@ -501,6 +508,7 @@ struct EncoderDebugSnapshot
   uint32_t read_wait_average_us;
   uint32_t read_wait_max_us;
   uint32_t process_errors;
+  uint32_t process_average_us;
   uint32_t process_max_us;
 };
 
@@ -524,7 +532,7 @@ void audio::encoder::debug_log_snapshot()
                                                                       snapshot.pcm_bytes)
                                               : 0;
   const uint32_t saving_permille = encoded_ratio_permille < 1000U ? 1000U - encoded_ratio_permille : 0;
-  LOGGER_INFO("Audio capture on=%u codec=%u cores=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu primary_frames=%lu primary_avg_us=%lu primary_max_us=%lu secondary_frames=%lu secondary_avg_us=%lu secondary_max_us=%lu secondary_overruns=%lu secondary_stack_min=%luB pcm_bytes=%lu encoded_bytes=%lu encoded_ratio=%lu.%lu%% saving=%lu.%lu%% read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
+  LOGGER_INFO("Audio capture on=%u codec=%u cores=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu primary_frames=%lu primary_avg_us=%lu primary_max_us=%lu secondary_frames=%lu secondary_avg_us=%lu secondary_max_us=%lu secondary_overruns=%lu secondary_stack_min=%luB pcm_bytes=%lu encoded_bytes=%lu encoded_ratio=%lu.%lu%% saving=%lu.%lu%% read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_avg_us=%lu process_max_us=%lu",
               snapshot.on ? 1U : 0U, static_cast<unsigned int>(snapshot.codec),
               static_cast<unsigned int>(snapshot.cores), static_cast<unsigned int>(snapshot.mode),
               static_cast<int>(snapshot.gain),
@@ -555,6 +563,7 @@ void audio::encoder::debug_log_snapshot()
               static_cast<unsigned long>(snapshot.read_wait_average_us),
               static_cast<unsigned long>(snapshot.read_wait_max_us),
               static_cast<unsigned long>(snapshot.process_errors),
+              static_cast<unsigned long>(snapshot.process_average_us),
               static_cast<unsigned long>(snapshot.process_max_us));
 }
 
@@ -584,45 +593,6 @@ static void updateRawPcmStats(const uint32_t *pcm, size_t size, RawPcmStats &sta
   stats.sample_pairs += sample_pairs;
 }
 
-static uint32_t getPcmPeak(const uint8_t *pcm, size_t size, AudioBit bit)
-{
-  uint32_t peak = 0;
-  const size_t bytes_per_sample = static_cast<size_t>(bit) / 8;
-  for (size_t offset = 0; bytes_per_sample > 0 && offset + bytes_per_sample <= size; offset += bytes_per_sample)
-  {
-    int64_t sample = 0;
-    if (bit == AUDIO_BIT_16)
-    {
-      sample = static_cast<int16_t>(static_cast<uint16_t>(pcm[offset]) |
-                                    (static_cast<uint16_t>(pcm[offset + 1]) << 8));
-    }
-    else if (bit == AUDIO_BIT_24)
-    {
-      int32_t value = static_cast<int32_t>(pcm[offset]) |
-                      (static_cast<int32_t>(pcm[offset + 1]) << 8) |
-                      (static_cast<int32_t>(pcm[offset + 2]) << 16);
-      if ((value & 0x00800000) != 0)
-      {
-        value |= 0xFF000000;
-      }
-      sample = value;
-    }
-    else
-    {
-      sample = static_cast<int32_t>(static_cast<uint32_t>(pcm[offset]) |
-                                    (static_cast<uint32_t>(pcm[offset + 1]) << 8) |
-                                    (static_cast<uint32_t>(pcm[offset + 2]) << 16) |
-                                    (static_cast<uint32_t>(pcm[offset + 3]) << 24));
-    }
-
-    const uint32_t magnitude = static_cast<uint32_t>(sample < 0 ? -sample : sample);
-    if (magnitude > peak)
-    {
-      peak = magnitude;
-    }
-  }
-  return peak;
-}
 #endif
 
 static int32_t readPcmSample(const uint8_t *pcm, AudioBit bit)
@@ -746,7 +716,9 @@ static void audioHandle(void *arg)
   uint32_t bytes_sent = 0;
   uint32_t read_errors = 0;
   uint32_t process_errors = 0;
+  uint32_t process_total_us = 0;
   uint32_t process_max_us = 0;
+  uint32_t process_calls = 0;
   uint32_t read_wait_total_us = 0;
   uint32_t read_wait_max_us = 0;
   uint32_t read_calls = 0;
@@ -792,7 +764,9 @@ static void audioHandle(void *arg)
         size = bytes_read;
 #ifdef BUILD_DEBUG
         frames_read++;
-        updateRawPcmStats(i2s_data1, size, raw_stats);
+        // 全量扫描192kHz PCM会侵占实时预算；每16帧抽样一帧足以诊断电平、直流与静音。
+        if ((frames_read & 0x0FU) == 1U)
+          updateRawPcmStats(i2s_data1, size, raw_stats);
         const uint32_t process_start_us = micros();
 #endif
         // read_len++;
@@ -811,9 +785,15 @@ static void audioHandle(void *arg)
         // 增益:先应用当前增益(自动模式用平滑中的auto_gain,其余用i2s_gain),
         // 再按输入电平更新下一帧增益。自实现线性增益,详见applyGain()注释。
         {
-          applyGain(i2s_data1, i2s_data2, sample_num,
-                    i2s_mode == AUDIO_MODE_AUTO ? auto_gain : static_cast<float>(i2s_gain));
-          in_data1 = false;
+          const float frame_gain = i2s_mode == AUDIO_MODE_AUTO
+                                       ? auto_gain
+                                       : static_cast<float>(i2s_gain);
+          // 0dB无需复制整帧；直接沿用I2S缓冲可节省高采样率下的内存带宽。
+          if (frame_gain < -0.001f || frame_gain > 0.001f)
+          {
+            applyGain(i2s_data1, i2s_data2, sample_num, frame_gain);
+            in_data1 = false;
+          }
           switch (i2s_mode)
             {
             // 自动增益
@@ -966,23 +946,8 @@ static void audioHandle(void *arg)
         }
         // 送到缓冲里面 (写完后再发布, 避免发送任务读到写了一半的数据)
         const uint8_t *output_data = reinterpret_cast<const uint8_t *>(in_data1 ? i2s_data1 : i2s_data2);
-        uint32_t peak_l = 0;
-        uint32_t peak_r = 0;
-        getPcmPeaks(output_data, size, i2s_bit, i2s_channel, peak_l, peak_r);
-#ifdef BUILD_DEBUG
-        // 输出峰值是诊断量，每约16帧抽样一次即可。
-        if ((frames_read & 0x0FU) == 1U)
-        {
-          const uint32_t frame_output_peak = getPcmPeak(output_data, size, i2s_bit);
-          if (frame_output_peak > output_peak)
-          {
-            output_peak = frame_output_peak;
-          }
-        }
-#endif
-
         const bool offloaded = dual_codec_enabled && dual_offload_next &&
-                               submitDualCodecJob(output_data, static_cast<uint32_t>(size), peak_l, peak_r);
+                               submitDualCodecJob(output_data, static_cast<uint32_t>(size));
         if (offloaded)
         {
           dual_offload_next = false;
@@ -992,6 +957,14 @@ static void audioHandle(void *arg)
         }
         else
         {
+          uint32_t peak_l = 0;
+          uint32_t peak_r = 0;
+          getPcmPeaks(output_data, size, i2s_bit, i2s_channel, peak_l, peak_r);
+#ifdef BUILD_DEBUG
+          const uint32_t frame_output_peak = peak_l > peak_r ? peak_l : peak_r;
+          if (frame_output_peak > output_peak)
+            output_peak = frame_output_peak;
+#endif
           const uint8_t *transport_data = nullptr;
           uint32_t transport_size = 0;
 #ifdef BUILD_DEBUG
@@ -1034,6 +1007,11 @@ static void audioHandle(void *arg)
               bytes_sent += dual_result.encoded_size;
               secondary_frames++;
               secondary_total_us += dual_result.process_us;
+              const uint32_t secondary_peak = dual_result.peak_l > dual_result.peak_r
+                                                  ? dual_result.peak_l
+                                                  : dual_result.peak_r;
+              if (secondary_peak > output_peak)
+                output_peak = secondary_peak;
             }
             if (dual_result.process_us > secondary_max_us)
               secondary_max_us = dual_result.process_us;
@@ -1054,6 +1032,8 @@ static void audioHandle(void *arg)
         }
 #ifdef BUILD_DEBUG
         const uint32_t process_us = micros() - process_start_us;
+        process_total_us += process_us;
+        process_calls++;
         if (process_us > process_max_us)
         {
           process_max_us = process_us;
@@ -1118,6 +1098,7 @@ static void audioHandle(void *arg)
       snapshot.read_wait_average_us = read_calls > 0 ? read_wait_total_us / read_calls : 0;
       snapshot.read_wait_max_us = read_wait_max_us;
       snapshot.process_errors = process_errors;
+      snapshot.process_average_us = process_calls > 0 ? process_total_us / process_calls : 0;
       snapshot.process_max_us = process_max_us;
       portENTER_CRITICAL(&encoder_debug_mux);
       encoder_debug_snapshot = snapshot;
@@ -1137,7 +1118,9 @@ static void audioHandle(void *arg)
       bytes_sent = 0;
       read_errors = 0;
       process_errors = 0;
+      process_total_us = 0;
       process_max_us = 0;
+      process_calls = 0;
       read_wait_total_us = 0;
       read_wait_max_us = 0;
       read_calls = 0;
