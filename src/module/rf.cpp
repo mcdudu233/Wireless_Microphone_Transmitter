@@ -88,9 +88,10 @@ static RfDebugSnapshot rf_debug_snapshot = {};
 static void rfDebugHandle(void *arg)
 {
   (void)arg;
-  vTaskDelay(pdMS_TO_TICKS(750));
+  vTaskDelay(pdMS_TO_TICKS(350));
   while (true)
   {
+    audio::encoder::debug_log_snapshot();
     RfDebugSnapshot snapshot = {};
     portENTER_CRITICAL(&rf_debug_mux);
     if (rf_debug_snapshot.ready)

@@ -305,41 +305,34 @@ struct EncoderDebugSnapshot
 static portMUX_TYPE encoder_debug_mux = portMUX_INITIALIZER_UNLOCKED;
 static EncoderDebugSnapshot encoder_debug_snapshot = {};
 
-static void encoderDebugHandle(void *arg)
+void audio::encoder::debug_log_snapshot()
 {
-  (void)arg;
-  vTaskDelay(pdMS_TO_TICKS(350));
-  while (true)
+  EncoderDebugSnapshot snapshot = {};
+  portENTER_CRITICAL(&encoder_debug_mux);
+  if (encoder_debug_snapshot.ready)
   {
-    EncoderDebugSnapshot snapshot = {};
-    portENTER_CRITICAL(&encoder_debug_mux);
-    if (encoder_debug_snapshot.ready)
-    {
-      snapshot = encoder_debug_snapshot;
-      encoder_debug_snapshot.ready = false;
-    }
-    portEXIT_CRITICAL(&encoder_debug_mux);
-    if (snapshot.ready)
-    {
-      LOGGER_INFO("Audio capture on=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu bytes=%lu read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
-                  snapshot.on ? 1U : 0U, static_cast<unsigned int>(snapshot.mode), static_cast<int>(snapshot.gain),
-                  static_cast<long>(snapshot.auto_gain_tenths / 10),
-                  static_cast<long>(labs(snapshot.auto_gain_tenths % 10)),
-                  static_cast<unsigned long>(snapshot.left_peak), static_cast<unsigned long>(snapshot.right_peak),
-                  static_cast<long>(snapshot.left_dc), static_cast<long>(snapshot.right_dc),
-                  static_cast<unsigned long>(snapshot.zero_permille / 10U),
-                  static_cast<unsigned long>(snapshot.zero_permille % 10U),
-                  static_cast<unsigned long>(snapshot.clipped_samples),
-                  static_cast<unsigned long>(snapshot.output_peak),
-                  static_cast<unsigned long>(snapshot.frames_read), static_cast<unsigned long>(snapshot.bytes_sent),
-                  static_cast<unsigned long>(snapshot.read_errors),
-                  static_cast<unsigned long>(snapshot.read_wait_average_us),
-                  static_cast<unsigned long>(snapshot.read_wait_max_us),
-                  static_cast<unsigned long>(snapshot.process_errors),
-                  static_cast<unsigned long>(snapshot.process_max_us));
-    }
-    vTaskDelay(pdMS_TO_TICKS(200));
+    snapshot = encoder_debug_snapshot;
+    encoder_debug_snapshot.ready = false;
   }
+  portEXIT_CRITICAL(&encoder_debug_mux);
+  if (!snapshot.ready)
+    return;
+  LOGGER_INFO("Audio capture on=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu bytes=%lu read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
+              snapshot.on ? 1U : 0U, static_cast<unsigned int>(snapshot.mode), static_cast<int>(snapshot.gain),
+              static_cast<long>(snapshot.auto_gain_tenths / 10),
+              static_cast<long>(labs(snapshot.auto_gain_tenths % 10)),
+              static_cast<unsigned long>(snapshot.left_peak), static_cast<unsigned long>(snapshot.right_peak),
+              static_cast<long>(snapshot.left_dc), static_cast<long>(snapshot.right_dc),
+              static_cast<unsigned long>(snapshot.zero_permille / 10U),
+              static_cast<unsigned long>(snapshot.zero_permille % 10U),
+              static_cast<unsigned long>(snapshot.clipped_samples),
+              static_cast<unsigned long>(snapshot.output_peak),
+              static_cast<unsigned long>(snapshot.frames_read), static_cast<unsigned long>(snapshot.bytes_sent),
+              static_cast<unsigned long>(snapshot.read_errors),
+              static_cast<unsigned long>(snapshot.read_wait_average_us),
+              static_cast<unsigned long>(snapshot.read_wait_max_us),
+              static_cast<unsigned long>(snapshot.process_errors),
+              static_cast<unsigned long>(snapshot.process_max_us));
 }
 
 static void updateRawPcmStats(const uint32_t *pcm, size_t size, RawPcmStats &stats)
@@ -910,13 +903,6 @@ void audio::encoder::setup()
   i2s_low_latency = false;
   i2s_dre = false;
   xTaskCreatePinnedToCore(audioHandle, "audio_encoder_handle", TASK_AUDIO_ENCODER_STACK, NULL, TASK_AUDIO_ENCODER_PRIORITY, NULL, TASK_AUDIO_ENCODER_CORE);
-#ifdef BUILD_DEBUG
-  if (xTaskCreatePinnedToCoreWithCaps(encoderDebugHandle, "audio_encoder_debug", TASK_AUDIO_ENCODER_DEBUG_STACK, nullptr, 1, nullptr,
-                                      0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
-  {
-    LOGGER_INFO("Audio Encoder debug task creation failed.");
-  }
-#endif
   LOGGER_INFO("Audio Encoder is started!");
 }
 
