@@ -283,6 +283,7 @@ struct EncoderDebugSnapshot
 {
   bool ready;
   bool on;
+  uint8_t codec;
   uint8_t mode;
   int8_t gain;
   int32_t auto_gain_tenths;
@@ -294,6 +295,7 @@ struct EncoderDebugSnapshot
   uint32_t clipped_samples;
   uint32_t output_peak;
   uint32_t frames_read;
+  uint32_t pcm_bytes;
   uint32_t bytes_sent;
   uint32_t read_errors;
   uint32_t read_wait_average_us;
@@ -317,8 +319,14 @@ void audio::encoder::debug_log_snapshot()
   portEXIT_CRITICAL(&encoder_debug_mux);
   if (!snapshot.ready)
     return;
-  LOGGER_INFO("Audio capture on=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu bytes=%lu read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
-              snapshot.on ? 1U : 0U, static_cast<unsigned int>(snapshot.mode), static_cast<int>(snapshot.gain),
+  const uint32_t encoded_ratio_permille = snapshot.pcm_bytes > 0
+                                              ? static_cast<uint32_t>(static_cast<uint64_t>(snapshot.bytes_sent) * 1000U /
+                                                                      snapshot.pcm_bytes)
+                                              : 0;
+  const uint32_t saving_permille = encoded_ratio_permille < 1000U ? 1000U - encoded_ratio_permille : 0;
+  LOGGER_INFO("Audio capture on=%u codec=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu pcm_bytes=%lu encoded_bytes=%lu encoded_ratio=%lu.%lu%% saving=%lu.%lu%% read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
+              snapshot.on ? 1U : 0U, static_cast<unsigned int>(snapshot.codec),
+              static_cast<unsigned int>(snapshot.mode), static_cast<int>(snapshot.gain),
               static_cast<long>(snapshot.auto_gain_tenths / 10),
               static_cast<long>(labs(snapshot.auto_gain_tenths % 10)),
               static_cast<unsigned long>(snapshot.left_peak), static_cast<unsigned long>(snapshot.right_peak),
@@ -327,7 +335,12 @@ void audio::encoder::debug_log_snapshot()
               static_cast<unsigned long>(snapshot.zero_permille % 10U),
               static_cast<unsigned long>(snapshot.clipped_samples),
               static_cast<unsigned long>(snapshot.output_peak),
-              static_cast<unsigned long>(snapshot.frames_read), static_cast<unsigned long>(snapshot.bytes_sent),
+              static_cast<unsigned long>(snapshot.frames_read), static_cast<unsigned long>(snapshot.pcm_bytes),
+              static_cast<unsigned long>(snapshot.bytes_sent),
+              static_cast<unsigned long>(encoded_ratio_permille / 10U),
+              static_cast<unsigned long>(encoded_ratio_permille % 10U),
+              static_cast<unsigned long>(saving_permille / 10U),
+              static_cast<unsigned long>(saving_permille % 10U),
               static_cast<unsigned long>(snapshot.read_errors),
               static_cast<unsigned long>(snapshot.read_wait_average_us),
               static_cast<unsigned long>(snapshot.read_wait_max_us),
@@ -512,6 +525,7 @@ static void audioHandle(void *arg)
   RawPcmStats raw_stats = {};
   uint32_t output_peak = 0;
   uint32_t frames_read = 0;
+  uint32_t pcm_bytes = 0;
   uint32_t bytes_sent = 0;
   uint32_t read_errors = 0;
   uint32_t process_errors = 0;
@@ -760,6 +774,7 @@ static void audioHandle(void *arg)
             output_peak = frame_output_peak;
           }
         }
+        pcm_bytes += static_cast<uint32_t>(size);
         bytes_sent += transport_size;
 #endif
         data = audio::buffer::getWritePointer(transport_size, static_cast<uint16_t>(size), i2s_codec,
@@ -810,6 +825,7 @@ static void audioHandle(void *arg)
       EncoderDebugSnapshot snapshot = {};
       snapshot.ready = true;
       snapshot.on = powerOn;
+      snapshot.codec = static_cast<uint8_t>(i2s_codec);
       snapshot.mode = static_cast<uint8_t>(i2s_mode);
       snapshot.gain = static_cast<int8_t>(i2s_gain);
       snapshot.auto_gain_tenths = auto_gain_tenths;
@@ -821,6 +837,7 @@ static void audioHandle(void *arg)
       snapshot.clipped_samples = raw_stats.clipped_samples;
       snapshot.output_peak = output_peak;
       snapshot.frames_read = frames_read;
+      snapshot.pcm_bytes = pcm_bytes;
       snapshot.bytes_sent = bytes_sent;
       snapshot.read_errors = read_errors;
       snapshot.read_wait_average_us = read_calls > 0 ? read_wait_total_us / read_calls : 0;
@@ -833,6 +850,7 @@ static void audioHandle(void *arg)
       raw_stats = {};
       output_peak = 0;
       frames_read = 0;
+      pcm_bytes = 0;
       bytes_sent = 0;
       read_errors = 0;
       process_errors = 0;
