@@ -3783,7 +3783,6 @@ CONFIG_AUDIO_ENCODER_ALAC_SUPPORT=y
 # end of Audio Encoder Configuration
 # end of Audio Codec Configuration
 
-
 #
 # Audio Effects Configuration
 #
