@@ -37,7 +37,8 @@ enum PacketClientStatus : uint8_t
   PACKET_CLIENT_STATUS_ERROR_UNKNOW = 255,
 };
 
-#define AUDIO_CODEC_SPEC_INFO_MAX_SIZE 32
+// esp_audio_codec 2.6.2 的 ALAC magic cookie 为48字节（含24字节封装头）。
+#define AUDIO_CODEC_SPEC_INFO_MAX_SIZE 48
 struct __attribute__((packed)) AudioCodecInfo
 {
   AudioCodec codec;

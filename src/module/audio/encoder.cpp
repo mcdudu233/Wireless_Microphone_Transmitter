@@ -164,9 +164,14 @@ static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, Audi
   if (codec == AUDIO_CODEC_ALAC)
   {
     esp_audio_enc_info_t info = {};
-    if (esp_alac_enc_get_info(codec_handle, &info) != ESP_AUDIO_ERR_OK ||
+    const esp_audio_err_t info_result = esp_alac_enc_get_info(codec_handle, &info);
+    if (info_result != ESP_AUDIO_ERR_OK || info.codec_spec_info == nullptr || info.spec_info_len == 0 ||
         info.spec_info_len > AUDIO_CODEC_SPEC_INFO_MAX_SIZE)
     {
+      LOGGER_WARN("Audio codec info invalid: codec=%u err=%d spec=%lu max=%u.",
+                  static_cast<unsigned int>(codec), static_cast<int>(info_result),
+                  static_cast<unsigned long>(info.spec_info_len),
+                  static_cast<unsigned int>(AUDIO_CODEC_SPEC_INFO_MAX_SIZE));
       closeCodecLocked();
       return false;
     }
