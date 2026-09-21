@@ -7,22 +7,6 @@
 #include "driver/rtc_io.h"
 #include "esp_sleep.h"
 
-// Arduino ADC oneshot封装没有为多个任务并发读取提供互斥保护。电源任务统一采样，
-// 系统日志和RF状态包只读取32位缓存，避免跨核重入后持续返回ESP_ERR_TIMEOUT。
-static volatile uint32_t batVoltageMillivolts = 0;
-static volatile uint32_t vccVoltageMillivolts = 0;
-
-static void samplePowerVoltages()
-{
-  const uint32_t bat = analogReadMilliVolts(ADC_BAT_IO);
-  const uint32_t vcc = analogReadMilliVolts(ADC_VCC_IO);
-  // 分压后的有效输入不会为0；瞬时失败时保留上次结果，避免误判低电关机。
-  if (bat > 0)
-    batVoltageMillivolts = bat;
-  if (vcc > 0)
-    vccVoltageMillivolts = vcc;
-}
-
 static void power_handle(void *arg)
 {
   // 按钮状态
@@ -53,7 +37,6 @@ static void power_handle(void *arg)
   while (true)
   {
     xTaskDelayUntil(&xLastWakeTime, xFrequency);
-    samplePowerVoltages();
 
     // 与接收器保持连接期间(含音频传输)不计入自动睡眠计时;
     // 仅从断开时刻起计时,超时仍未重连才深睡
@@ -321,7 +304,6 @@ void power::setup()
   analogReadResolution(16);
   // 衰减 0~3100mV
   analogSetAttenuation(ADC_11db);
-  samplePowerVoltages();
 
   // 检查唤醒状态
   wakeUp();
@@ -332,12 +314,12 @@ void power::setup()
 
 double power::getVCCVoltage()
 {
-  return vccVoltageMillivolts / 1000.0 * 3.0;
+  return analogReadMilliVolts(ADC_VCC_IO) / 1000.0 * 3.0;
 }
 
 double power::getBATVoltage()
 {
-  return batVoltageMillivolts / 1000.0 * 2.0;
+  return analogReadMilliVolts(ADC_BAT_IO) / 1000.0 * 2.0;
 }
 
 bool power::isUSBSupply()

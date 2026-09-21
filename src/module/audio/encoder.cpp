@@ -78,7 +78,7 @@ static AudioCodecInfo codec_info = {};
 static uint32_t codec_info_revision = 0;
 
 // 高带宽ALAC采用两个独立编码实例交错处理连续帧。主任务在CPU1编码一帧，
-// 下一帧复制到内部RAM交给CPU0；随后按捕获顺序统一发布，线上协议与接收端均无需改变。
+// 下一帧复制到PSRAM交给CPU0；随后按捕获顺序统一发布，线上协议与接收端均无需改变。
 struct DualCodecJob
 {
   uint8_t *pcm;
@@ -1150,7 +1150,7 @@ void audio::encoder::setup()
   codec_output_data = static_cast<uint8_t *>(
       heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   dual_codec_job.pcm = static_cast<uint8_t *>(
-      heap_caps_malloc(AUDIO_BUFFER_MAX_DATA_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+      heap_caps_malloc(AUDIO_BUFFER_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   dual_codec_job.encoded = static_cast<uint8_t *>(
       heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   dual_codec_queue = xQueueCreate(1, sizeof(uint8_t));
@@ -1169,10 +1169,11 @@ void audio::encoder::setup()
   digitalWrite(AUDIO_ENCODER_MD1, LOW);
   i2s_low_latency = false;
   i2s_dre = false;
-  if (xTaskCreatePinnedToCore(dualCodecHandle, "audio_encoder_secondary",
-                              TASK_AUDIO_ENCODER_SECONDARY_STACK, nullptr,
-                              TASK_AUDIO_ENCODER_SECONDARY_PRIORITY, nullptr,
-                              TASK_AUDIO_ENCODER_SECONDARY_CORE) == pdPASS)
+  if (xTaskCreatePinnedToCoreWithCaps(dualCodecHandle, "audio_encoder_secondary",
+                                      TASK_AUDIO_ENCODER_SECONDARY_STACK, nullptr,
+                                      TASK_AUDIO_ENCODER_SECONDARY_PRIORITY, nullptr,
+                                      TASK_AUDIO_ENCODER_SECONDARY_CORE,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS)
   {
     dual_worker_ready = true;
   }
