@@ -31,11 +31,6 @@
 #define TASK_AUDIO_ENCODER_PERIOD 5 // 这里必须和编码器轮询周期一样！
 #define TASK_AUDIO_ENCODER_PRIORITY 5
 #define TASK_AUDIO_ENCODER_STACK 40960
-#define TASK_AUDIO_ENCODER_SECONDARY_CORE 0
-// 必须低于RF优先级：CPU0编码允许被发送任务抢占，避免高码率时阻塞无线发包。
-#define TASK_AUDIO_ENCODER_SECONDARY_PRIORITY 5
-// 实测使用约1.3KB；4KB内部RAM栈消除PSRAM栈访问延迟并保留余量。
-#define TASK_AUDIO_ENCODER_SECONDARY_STACK 4096
 
 #define TASK_TUSB_CORE 1
 #define TASK_TUSB_PRIORITY 3
@@ -113,9 +108,22 @@ inline constexpr bool audio_codec_supported(AudioCodec codec, AudioRate rate, Au
   const bool valid_bit = bit == AUDIO_BIT_16 || bit == AUDIO_BIT_24 || bit == AUDIO_BIT_32;
   if (!valid_channel || !valid_rate || !valid_bit)
     return false;
-  if (codec == AUDIO_CODEC_NONE || codec == AUDIO_CODEC_ALAC)
+  if (codec == AUDIO_CODEC_NONE)
     return true;
+  // ESP32-S3单核ALAC的稳定上限为96kHz/32bit/双声道；192kHz不提供压缩。
+  if (codec == AUDIO_CODEC_ALAC)
+    return rate <= AUDIO_RATE_96000;
   return codec == AUDIO_CODEC_OPUS && rate == AUDIO_RATE_48000 && bit == AUDIO_BIT_16;
+}
+
+inline constexpr AudioCodec audio_codec_fallback(AudioCodec codec, AudioRate rate, AudioBit bit,
+                                                 AudioChannel channel)
+{
+  if (audio_codec_supported(codec, rate, bit, channel))
+    return codec;
+  return codec == AUDIO_CODEC_OPUS && audio_codec_supported(AUDIO_CODEC_ALAC, rate, bit, channel)
+             ? AUDIO_CODEC_ALAC
+             : AUDIO_CODEC_NONE;
 }
 
 // 音频模式

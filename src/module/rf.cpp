@@ -1415,12 +1415,14 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     }
     LOGGER_INFO("RF get audio control.");
     ServerControlAudioPacket *src = &packet->packet.serverControlAudio;
-    if (!audio_codec_supported(src->codec, src->rate, src->bit, src->channel))
+    const AudioCodec requested_codec = src->codec;
+    src->codec = audio_codec_fallback(src->codec, src->rate, src->bit, src->channel);
+    if (src->codec != requested_codec)
     {
-      LOGGER_WARN("RF rejected unsupported codec=%u for %luHz/%ubit/%uch.",
-                  static_cast<unsigned int>(src->codec), static_cast<unsigned long>(src->rate),
-                  static_cast<unsigned int>(src->bit), static_cast<unsigned int>(src->channel));
-      return false;
+      LOGGER_WARN("RF adjusted unsupported codec=%u to %u for %luHz/%ubit/%uch.",
+                  static_cast<unsigned int>(requested_codec), static_cast<unsigned int>(src->codec),
+                  static_cast<unsigned long>(src->rate), static_cast<unsigned int>(src->bit),
+                  static_cast<unsigned int>(src->channel));
     }
     // BLE与WiFi LR仅支持固定音频格式；自动模式由接收器按链路质量下发有效格式。
     if (rf_mode_locks_audio(config::status.rf.mode) &&
