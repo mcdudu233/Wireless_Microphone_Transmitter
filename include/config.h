@@ -19,7 +19,8 @@
 #define TASK_SYSTEM_CORE 1
 #define TASK_SYSTEM_PERIOD 1000
 #define TASK_SYSTEM_PRIORITY 1
-#define TASK_SYSTEM_STACK 3072
+// 调试构建统一输出系统、编码器和RF诊断，保留原rf_debug长日志格式化所需栈余量。
+#define TASK_SYSTEM_STACK 4096
 
 #define TASK_POWER_CORE 1
 #define TASK_POWER_PERIOD 10
@@ -40,7 +41,6 @@
 #define TASK_RF_PRIORITY 8
 // 模式切换会在本任务内联调用WiFi/NimBLE的关闭与初始化(调用链很深),加大栈深防止溢出
 #define TASK_RF_STACK 6144
-#define TASK_RF_DEBUG_STACK 4096
 
 // 射频模式
 enum RFMode : uint8_t

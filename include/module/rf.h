@@ -147,6 +147,9 @@ struct __attribute__((packed)) Packet
 namespace rf
 {
   void setup();
+#ifdef BUILD_DEBUG
+  void debug_log_snapshot();
+#endif
   // 是否与接收器保持连接(BLE通道已建立或WiFi socket可用)
   bool isConnected();
 }

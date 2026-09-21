@@ -11,7 +11,6 @@
 #include "esp_ae_ch_cvt.h"
 #include "esp_alac_enc.h"
 #include "esp_opus_enc.h"
-#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 
 // I2S 参数

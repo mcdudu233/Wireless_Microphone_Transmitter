@@ -12,7 +12,6 @@
 #include "esp_mac.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
-#include "freertos/idf_additions.h"
 #include "lwip/err.h"
 #include "lwip/api.h"
 
@@ -85,49 +84,42 @@ struct RfDebugSnapshot
 static portMUX_TYPE rf_debug_mux = portMUX_INITIALIZER_UNLOCKED;
 static RfDebugSnapshot rf_debug_snapshot = {};
 
-static void rfDebugHandle(void *arg)
+void rf::debug_log_snapshot()
 {
-  (void)arg;
-  vTaskDelay(pdMS_TO_TICKS(350));
-  while (true)
+  RfDebugSnapshot snapshot = {};
+  portENTER_CRITICAL(&rf_debug_mux);
+  if (rf_debug_snapshot.ready)
   {
-    audio::encoder::debug_log_snapshot();
-    RfDebugSnapshot snapshot = {};
-    portENTER_CRITICAL(&rf_debug_mux);
-    if (rf_debug_snapshot.ready)
+    snapshot = rf_debug_snapshot;
+    rf_debug_snapshot.ready = false;
+  }
+  portEXIT_CRITICAL(&rf_debug_mux);
+  if (snapshot.ready)
+  {
+    if (snapshot.ble_mode)
     {
-      snapshot = rf_debug_snapshot;
-      rf_debug_snapshot.ready = false;
+      LOGGER_INFO("Audio TX BLE parts=%lu payload=%lu send_fail=%lu busy=%d busy_ms=%lu retry_ms=%lu recoveries=%lu",
+                  static_cast<unsigned long>(snapshot.ble_parts),
+                  static_cast<unsigned long>(snapshot.ble_payload),
+                  static_cast<unsigned long>(snapshot.ble_fail), snapshot.ble_busy,
+                  static_cast<unsigned long>(snapshot.ble_busy_ms),
+                  static_cast<unsigned long>(snapshot.ble_retry_ms),
+                  static_cast<unsigned long>(snapshot.ble_recoveries));
     }
-    portEXIT_CRITICAL(&rf_debug_mux);
-    if (snapshot.ready)
+    else
     {
-      if (snapshot.ble_mode)
-      {
-        LOGGER_INFO("Audio TX BLE parts=%lu payload=%lu send_fail=%lu busy=%d busy_ms=%lu retry_ms=%lu recoveries=%lu",
-                    static_cast<unsigned long>(snapshot.ble_parts),
-                    static_cast<unsigned long>(snapshot.ble_payload),
-                    static_cast<unsigned long>(snapshot.ble_fail), snapshot.ble_busy,
-                    static_cast<unsigned long>(snapshot.ble_busy_ms),
-                    static_cast<unsigned long>(snapshot.ble_retry_ms),
-                    static_cast<unsigned long>(snapshot.ble_recoveries));
-      }
-      else
-      {
-        LOGGER_INFO("Audio TX WiFi frames=%lu skipped=%lu backlog_max=%lu parts=%lu payload=%lu sent_parts=%lu sent_payload=%lu send_fail=%lu alloc_fail=%lu max_batch_us=%lu rssi=%ld",
-                    static_cast<unsigned long>(snapshot.buffer.frames),
-                    static_cast<unsigned long>(snapshot.buffer.skipped_frames),
-                    static_cast<unsigned long>(snapshot.buffer.max_backlog),
-                    static_cast<unsigned long>(snapshot.buffer.parts),
-                    static_cast<unsigned long>(snapshot.buffer.payload_bytes),
-                    static_cast<unsigned long>(snapshot.sent_parts),
-                    static_cast<unsigned long>(snapshot.sent_payload),
-                    static_cast<unsigned long>(snapshot.send_fail),
-                    static_cast<unsigned long>(snapshot.buffer.allocation_errors),
-                    static_cast<unsigned long>(snapshot.max_batch_us), static_cast<long>(snapshot.rssi));
-      }
+      LOGGER_INFO("Audio TX WiFi frames=%lu skipped=%lu backlog_max=%lu parts=%lu payload=%lu sent_parts=%lu sent_payload=%lu send_fail=%lu alloc_fail=%lu max_batch_us=%lu rssi=%ld",
+                  static_cast<unsigned long>(snapshot.buffer.frames),
+                  static_cast<unsigned long>(snapshot.buffer.skipped_frames),
+                  static_cast<unsigned long>(snapshot.buffer.max_backlog),
+                  static_cast<unsigned long>(snapshot.buffer.parts),
+                  static_cast<unsigned long>(snapshot.buffer.payload_bytes),
+                  static_cast<unsigned long>(snapshot.sent_parts),
+                  static_cast<unsigned long>(snapshot.sent_payload),
+                  static_cast<unsigned long>(snapshot.send_fail),
+                  static_cast<unsigned long>(snapshot.buffer.allocation_errors),
+                  static_cast<unsigned long>(snapshot.max_batch_us), static_cast<long>(snapshot.rssi));
     }
-    vTaskDelay(pdMS_TO_TICKS(200));
   }
 }
 #endif
@@ -1883,12 +1875,5 @@ void rf::setup()
   }
   // 启动发送接收线程
   xTaskCreatePinnedToCore(rf_handle, "rf_handle", TASK_RF_STACK, NULL, TASK_RF_PRIORITY, NULL, TASK_RF_CORE);
-#ifdef BUILD_DEBUG
-  if (xTaskCreatePinnedToCoreWithCaps(rfDebugHandle, "rf_debug", TASK_RF_DEBUG_STACK, nullptr, 1, nullptr,
-                                      1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
-  {
-    LOGGER_INFO("RF debug task creation failed.");
-  }
-#endif
   LOGGER_INFO("Radio Frequency is started!");
 }

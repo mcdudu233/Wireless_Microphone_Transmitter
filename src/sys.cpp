@@ -2,7 +2,9 @@
 #include "config.h"
 #include "sys.h"
 
+#include "module/audio/encoder.h"
 #include "module/power.h"
+#include "module/rf.h"
 
 SystemInfo systemInfo;
 
@@ -94,6 +96,8 @@ static void system_handle(void *arg)
                 minStackTask, (unsigned)minStack,
                 power::getBATVoltage(), power::getBATPercent(),
                 power::getVCCVoltage(), power::isCharging() ? 1 : 0);
+    audio::encoder::debug_log_snapshot();
+    rf::debug_log_snapshot();
 #endif
 
 #ifdef SYSTEM_PRINT_INFORMATION
