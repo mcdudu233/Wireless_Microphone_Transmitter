@@ -15,6 +15,9 @@
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 
+static_assert(TASK_AUDIO_ENCODER_SECONDARY_PRIORITY < TASK_RF_PRIORITY,
+              "Secondary audio encoder must not block the RF task");
+
 // I2S 参数
 static const i2s_chan_config_t i2s_chan_cfg = {
     .id = I2S_NUM_AUTO,
@@ -78,7 +81,7 @@ static AudioCodecInfo codec_info = {};
 static uint32_t codec_info_revision = 0;
 
 // 高带宽ALAC采用两个独立编码实例交错处理连续帧。主任务在CPU1编码一帧，
-// 下一帧复制到PSRAM交给CPU0；随后按捕获顺序统一发布，线上协议与接收端均无需改变。
+// 下一帧复制到内部RAM交给CPU0；随后按捕获顺序统一发布，线上协议与接收端均无需改变。
 struct DualCodecJob
 {
   uint8_t *pcm;
@@ -107,6 +110,7 @@ static bool dual_worker_ready = false;
 static bool dual_codec_enabled = false;
 static bool dual_job_pending = false;
 static bool dual_offload_next = false;
+static constexpr uint32_t DUAL_CODEC_FRAME_BUDGET_US = AUDIO_ENCODER_POLLING_CYCLE * 2U * 1000U;
 // 音频任务会持续使用I2S和效果器句柄，控制任务重配时必须等待当前帧处理完成，
 // 否则关闭句柄会与esp_ae_*_process并发并触发use-after-free。
 static SemaphoreHandle_t encoder_mutex = NULL;
@@ -483,8 +487,13 @@ struct EncoderDebugSnapshot
   uint32_t clipped_samples;
   uint32_t output_peak;
   uint32_t frames_read;
+  uint32_t primary_frames;
+  uint32_t primary_average_us;
+  uint32_t primary_max_us;
   uint32_t secondary_frames;
+  uint32_t secondary_average_us;
   uint32_t secondary_max_us;
+  uint32_t secondary_overruns;
   uint32_t secondary_stack_min_free;
   uint32_t pcm_bytes;
   uint32_t bytes_sent;
@@ -515,7 +524,7 @@ void audio::encoder::debug_log_snapshot()
                                                                       snapshot.pcm_bytes)
                                               : 0;
   const uint32_t saving_permille = encoded_ratio_permille < 1000U ? 1000U - encoded_ratio_permille : 0;
-  LOGGER_INFO("Audio capture on=%u codec=%u cores=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu secondary_frames=%lu secondary_max_us=%lu secondary_stack_min=%luB pcm_bytes=%lu encoded_bytes=%lu encoded_ratio=%lu.%lu%% saving=%lu.%lu%% read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
+  LOGGER_INFO("Audio capture on=%u codec=%u cores=%u mode=%u gain=%d agc_gain=%ld.%01lddB raw_l_peak=%lu raw_r_peak=%lu raw_l_dc=%ld raw_r_dc=%ld zero=%lu.%lu%% clip=%lu output_peak=%lu frames=%lu primary_frames=%lu primary_avg_us=%lu primary_max_us=%lu secondary_frames=%lu secondary_avg_us=%lu secondary_max_us=%lu secondary_overruns=%lu secondary_stack_min=%luB pcm_bytes=%lu encoded_bytes=%lu encoded_ratio=%lu.%lu%% saving=%lu.%lu%% read_errors=%lu read_avg_us=%lu read_max_us=%lu process_errors=%lu process_max_us=%lu",
               snapshot.on ? 1U : 0U, static_cast<unsigned int>(snapshot.codec),
               static_cast<unsigned int>(snapshot.cores), static_cast<unsigned int>(snapshot.mode),
               static_cast<int>(snapshot.gain),
@@ -528,8 +537,13 @@ void audio::encoder::debug_log_snapshot()
               static_cast<unsigned long>(snapshot.clipped_samples),
               static_cast<unsigned long>(snapshot.output_peak),
               static_cast<unsigned long>(snapshot.frames_read),
+              static_cast<unsigned long>(snapshot.primary_frames),
+              static_cast<unsigned long>(snapshot.primary_average_us),
+              static_cast<unsigned long>(snapshot.primary_max_us),
               static_cast<unsigned long>(snapshot.secondary_frames),
+              static_cast<unsigned long>(snapshot.secondary_average_us),
               static_cast<unsigned long>(snapshot.secondary_max_us),
+              static_cast<unsigned long>(snapshot.secondary_overruns),
               static_cast<unsigned long>(snapshot.secondary_stack_min_free),
               static_cast<unsigned long>(snapshot.pcm_bytes),
               static_cast<unsigned long>(snapshot.bytes_sent),
@@ -720,8 +734,13 @@ static void audioHandle(void *arg)
   RawPcmStats raw_stats = {};
   uint32_t output_peak = 0;
   uint32_t frames_read = 0;
+  uint32_t primary_frames = 0;
+  uint32_t primary_total_us = 0;
+  uint32_t primary_max_us = 0;
   uint32_t secondary_frames = 0;
+  uint32_t secondary_total_us = 0;
   uint32_t secondary_max_us = 0;
+  uint32_t secondary_overruns = 0;
   uint32_t secondary_stack_min_free = UINT32_MAX;
   uint32_t pcm_bytes = 0;
   uint32_t bytes_sent = 0;
@@ -975,6 +994,9 @@ static void audioHandle(void *arg)
         {
           const uint8_t *transport_data = nullptr;
           uint32_t transport_size = 0;
+#ifdef BUILD_DEBUG
+          const uint32_t primary_started_us = micros();
+#endif
           if (!encodeFrame(output_data, static_cast<uint32_t>(size), transport_data, transport_size))
           {
             LOGGER_WARN("Audio codec encode failed: codec=%u pcm=%u.",
@@ -985,6 +1007,13 @@ static void audioHandle(void *arg)
             encoderTaskGive();
             continue;
           }
+#ifdef BUILD_DEBUG
+          const uint32_t primary_us = micros() - primary_started_us;
+          primary_frames++;
+          primary_total_us += primary_us;
+          if (primary_us > primary_max_us)
+            primary_max_us = primary_us;
+#endif
 
           // 上一帧可能由CPU0完成；必须先发布它，再发布当前CPU1帧，保证帧序严格递增。
           DualCodecResult dual_result = {};
@@ -1004,9 +1033,12 @@ static void audioHandle(void *arg)
             {
               bytes_sent += dual_result.encoded_size;
               secondary_frames++;
+              secondary_total_us += dual_result.process_us;
             }
             if (dual_result.process_us > secondary_max_us)
               secondary_max_us = dual_result.process_us;
+            if (dual_result.process_us > DUAL_CODEC_FRAME_BUDGET_US)
+              secondary_overruns++;
             if (dual_result.stack_min_free < secondary_stack_min_free)
               secondary_stack_min_free = dual_result.stack_min_free;
             if (dual_result.process_us > process_max_us)
@@ -1070,8 +1102,13 @@ static void audioHandle(void *arg)
       snapshot.clipped_samples = raw_stats.clipped_samples;
       snapshot.output_peak = output_peak;
       snapshot.frames_read = frames_read;
+      snapshot.primary_frames = primary_frames;
+      snapshot.primary_average_us = primary_frames > 0 ? primary_total_us / primary_frames : 0;
+      snapshot.primary_max_us = primary_max_us;
       snapshot.secondary_frames = secondary_frames;
+      snapshot.secondary_average_us = secondary_frames > 0 ? secondary_total_us / secondary_frames : 0;
       snapshot.secondary_max_us = secondary_max_us;
+      snapshot.secondary_overruns = secondary_overruns;
       snapshot.secondary_stack_min_free = secondary_stack_min_free == UINT32_MAX
                                               ? 0
                                               : secondary_stack_min_free;
@@ -1088,8 +1125,13 @@ static void audioHandle(void *arg)
       raw_stats = {};
       output_peak = 0;
       frames_read = 0;
+      primary_frames = 0;
+      primary_total_us = 0;
+      primary_max_us = 0;
       secondary_frames = 0;
+      secondary_total_us = 0;
       secondary_max_us = 0;
+      secondary_overruns = 0;
       secondary_stack_min_free = UINT32_MAX;
       pcm_bytes = 0;
       bytes_sent = 0;
@@ -1150,7 +1192,7 @@ void audio::encoder::setup()
   codec_output_data = static_cast<uint8_t *>(
       heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   dual_codec_job.pcm = static_cast<uint8_t *>(
-      heap_caps_malloc(AUDIO_BUFFER_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      heap_caps_malloc(AUDIO_BUFFER_MAX_DATA_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   dual_codec_job.encoded = static_cast<uint8_t *>(
       heap_caps_malloc(AUDIO_TRANSPORT_MAX_DATA_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   dual_codec_queue = xQueueCreate(1, sizeof(uint8_t));
@@ -1169,11 +1211,10 @@ void audio::encoder::setup()
   digitalWrite(AUDIO_ENCODER_MD1, LOW);
   i2s_low_latency = false;
   i2s_dre = false;
-  if (xTaskCreatePinnedToCoreWithCaps(dualCodecHandle, "audio_encoder_secondary",
-                                      TASK_AUDIO_ENCODER_SECONDARY_STACK, nullptr,
-                                      TASK_AUDIO_ENCODER_SECONDARY_PRIORITY, nullptr,
-                                      TASK_AUDIO_ENCODER_SECONDARY_CORE,
-                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS)
+  if (xTaskCreatePinnedToCore(dualCodecHandle, "audio_encoder_secondary",
+                              TASK_AUDIO_ENCODER_SECONDARY_STACK, nullptr,
+                              TASK_AUDIO_ENCODER_SECONDARY_PRIORITY, nullptr,
+                              TASK_AUDIO_ENCODER_SECONDARY_CORE) == pdPASS)
   {
     dual_worker_ready = true;
   }
