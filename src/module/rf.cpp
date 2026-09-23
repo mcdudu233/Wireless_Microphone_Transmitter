@@ -1611,6 +1611,8 @@ static void rf_handle(void *arg)
             bleStatusPacket->type = PACKET_TYPE_CLIENT_STATUS;
             bleStatusPacket->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
             bleStatusPacket->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
+            bleStatusPacket->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
+            bleStatusPacket->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
             bleStatusPacket->packet.clientStatus.gain = audio::encoder::isOn()
                                                            ? audio::encoder::getGain()
                                                            : config::status.audio.gain;
@@ -1777,6 +1779,8 @@ static void rf_handle(void *arg)
             packet->type = PACKET_TYPE_CLIENT_STATUS;
             packet->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
             packet->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
+            packet->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
+            packet->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
             // 编码器未启动(仅配对未推流)时上报命令增益,即接收端配置的初始增益
             packet->packet.clientStatus.gain = audio::encoder::isOn()
                                                    ? audio::encoder::getGain()

@@ -6,12 +6,14 @@
 #include "module/audio/power.h"
 #include "module/audio/buffer.h"
 #include "module/audio/encoder.h"
-#include "module/usb/usb.h"
 #include "module/rf.h"
+#include "hal/usb_serial_jtag_ll.h"
 
 extern "C" void app_main()
 {
   logger::setup();
+  // 保持上电即启用的 USB Serial/JTAG 引脚，供下载、调试及串口日志使用。
+  usb_serial_jtag_ll_phy_enable_pad(true);
   config::setup();
   led::setup();
   power::setup();
@@ -22,7 +24,7 @@ extern "C" void app_main()
   audio::power::setup();
   audio::buffer::setup();
   audio::encoder::setup();
-  // TODO: usb::setup();
+  // USB Serial/JTAG 由 ROM/启动配置保持启用，不切换到 OTG 设备模式。
   rf::setup();
 
   LOGGER_INFO("All modules are started now!");

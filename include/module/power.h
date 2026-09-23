@@ -36,4 +36,6 @@ namespace power
   bool isCharging();
   // 获取电量
   double getBATPercent();
+  // 最近一次片上温度采样；INT8_MIN 表示传感器不可用。
+  int8_t getCpuTemperatureCelsius();
 }

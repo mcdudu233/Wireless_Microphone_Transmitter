@@ -58,6 +58,8 @@ struct __attribute__((packed)) ClientStatusPacket
   PacketClientStatus status;
   uint8_t battery;
   AudioGain gain; // 发射端当前实际增益(dB):自动增益/峰值减少模式下动态变化,供接收端跟踪
+  int8_t temperature_celsius; // ESP32-S3 片上温度，INT8_MIN 表示读数不可用
+  uint8_t charging;            // 1=外部供电且充电引脚有效，0=未充电
 };
 
 // 服务端控制设备
@@ -83,6 +85,7 @@ struct __attribute__((packed)) ServerControlAudioPacket
   bool lowLatency; // PCM1822 MD0:低延迟滤波器(仅96kHz及以下生效)
   bool dre;        // PCM1822 MD1:动态范围增强DRE(仅48kHz及以下生效)
 };
+static_assert(sizeof(ClientStatusPacket) == 5, "Client status wire format changed");
 
 // WIFI传输包
 #define PACKET_WIFI_AUDIO_HEAD_SIZE (sizeof(uint8_t) + sizeof(WiFiAudioPacket) - PACKET_WIFI_AUDIO_DATA_MAX_SIZE)

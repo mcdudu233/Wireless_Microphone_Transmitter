@@ -5,7 +5,14 @@
 #include "module/rf.h"
 
 #include "driver/rtc_io.h"
+#include "driver/temperature_sensor.h"
 #include "esp_sleep.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+
+static temperature_sensor_handle_t cpuTemperatureSensor = nullptr;
+static std::atomic<int8_t> cpuTemperatureCelsius{INT8_MIN};
 
 static void power_handle(void *arg)
 {
@@ -18,7 +25,8 @@ static void power_handle(void *arg)
   bool batterySupply = false;
   bool batteryCharging = false;
   double batteryPercent = 100.0;
-  bool batteryCorrected = false;
+  uint8_t lowBatterySamples = 0;
+  unsigned long batterySampleLastTime = millis() - 1000;
   bool batteryNotify = false;
   uint32_t batteryNotifyLastRGB;
   bool batteryAlert = false;
@@ -83,32 +91,31 @@ static void power_handle(void *arg)
       }
     }
 
-    // 更新电池信息
-    batterySupply = power::isBATSupply();
-    batteryCharging = power::isCharging();
-    double nowBatteryPercent = power::getBATPercent();
-    if (nowBatteryPercent < batteryPercent)
+    // ADC 与温度按秒采样；充电时电量允许回升，避免一直锁在历史最低值。
+    if (nowTime - batterySampleLastTime >= 1000)
     {
-      batteryPercent = nowBatteryPercent;
-    }
-
-    // 自动校准电池电压
-    if (!batteryCorrected)
-    {
-      if (!batterySupply && !batteryCharging)
+      batterySampleLastTime = nowTime;
+      batterySupply = power::isBATSupply();
+      batteryCharging = !batterySupply && digitalRead(CHARGING_IO) == LOW;
+      batteryPercent = power::getBATPercent();
+      lowBatterySamples = batterySupply && !batteryCharging &&
+                                  batteryPercent <= BATTERY_LOW_PERCENT
+                              ? (uint8_t)std::min<int>(lowBatterySamples + 1, 3)
+                              : 0;
+      if (cpuTemperatureSensor != nullptr)
       {
-        config::config.battery.isCorrected = true;
-        config::config.battery.bias = BATTERY_MAX - power::getBATVoltage();
-        config::save();
-        batteryCorrected = true;
-        LOGGER_INFO("Battery voltage is corrected.");
+        float celsius = 0;
+        cpuTemperatureCelsius.store(temperature_sensor_get_celsius(cpuTemperatureSensor, &celsius) == ESP_OK &&
+                                            std::isfinite(celsius) && celsius >= -10 && celsius <= 100
+                                        ? static_cast<int8_t>(std::lround(celsius))
+                                        : INT8_MIN);
       }
     }
 
     // 电量过低提示或者关机
     if (batterySupply && !batteryCharging)
     {
-      if (batteryPercent <= BATTERY_LOW_PERCENT)
+      if (lowBatterySamples >= 3)
       {
         // 太低关机
         power::deepSleep();
@@ -138,6 +145,12 @@ static void power_handle(void *arg)
         }
         else
         {
+          if (batteryNotify)
+          {
+            led::rgb(batteryNotifyLastRGB);
+            batteryNotify = false;
+          }
+          batteryAlertLastRGB = led::getLastColor();
           batteryAlertBool = true;
           batteryAlertNumber = 0x00;
           batteryAlert = true;
@@ -148,6 +161,12 @@ static void power_handle(void *arg)
         // 太低提示
         if (!batteryNotify)
         {
+          if (batteryAlert)
+          {
+            led::rgb(batteryAlertLastRGB);
+            batteryAlert = false;
+          }
+          batteryNotifyLastRGB = led::getLastColor();
           led::red();
           batteryNotify = true;
         }
@@ -308,6 +327,21 @@ void power::setup()
   // 检查唤醒状态
   wakeUp();
 
+  // ESP32-S3 片上温度。20~100°C 档覆盖过热阈值；不可用时上报未知。
+  const temperature_sensor_config_t temperature_config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(20, 100);
+  esp_err_t temperature_result = temperature_sensor_install(&temperature_config, &cpuTemperatureSensor);
+  if (temperature_result == ESP_OK)
+  {
+    temperature_result = temperature_sensor_enable(cpuTemperatureSensor);
+    if (temperature_result != ESP_OK)
+    {
+      temperature_sensor_uninstall(cpuTemperatureSensor);
+      cpuTemperatureSensor = nullptr;
+    }
+  }
+  if (temperature_result != ESP_OK)
+    LOGGER_WARN("CPU temperature sensor unavailable: %s", esp_err_to_name(temperature_result));
+
   xTaskCreatePinnedToCore(power_handle, "power_handle", TASK_POWER_STACK, NULL, TASK_POWER_PRIORITY, NULL, TASK_POWER_CORE);
   LOGGER_INFO("Power is started!");
 }
@@ -334,14 +368,16 @@ bool power::isBATSupply()
 
 bool power::isCharging()
 {
-  return !digitalRead(CHARGING_IO);
+  return isUSBSupply() && digitalRead(CHARGING_IO) == LOW;
 }
 
 double power::getBATPercent()
 {
   double vol = getBATVoltage();
   // 如果进行了电压校准
-  if (config::config.battery.isCorrected)
+  // 旧固件可能在未充满时将电压强行校准到 4.2V，只接受合理的小偏移。
+  if (config::config.battery.isCorrected && std::isfinite(config::config.battery.bias) &&
+      std::fabs(config::config.battery.bias) <= 0.15f)
   {
     vol += config::config.battery.bias;
   }
@@ -360,4 +396,9 @@ double power::getBATPercent()
     percent = (vol - BATTERY_MIN) / (BATTERY_MAX - BATTERY_MIN);
   }
   return percent * 100.0;
+}
+
+int8_t power::getCpuTemperatureCelsius()
+{
+  return cpuTemperatureCelsius.load();
 }
