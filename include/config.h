@@ -10,9 +10,9 @@
 
 // USB bcdDevice 用的 BCD 编码版本号，由 CONFIG_VERSION_VALUE 自动派生（大/小版本均限 0~99）
 // 修改版本号时只需修改 CONFIG_VERSION_VALUE，请勿单独改动此处
-#define CONFIG_VERSION_BCD \
-  ((((CONFIG_VERSION_VALUE >> 8) / 10) << 12) | \
-   (((CONFIG_VERSION_VALUE >> 8) % 10) << 8) | \
+#define CONFIG_VERSION_BCD                              \
+  ((((CONFIG_VERSION_VALUE >> 8) / 10) << 12) |         \
+   (((CONFIG_VERSION_VALUE >> 8) % 10) << 8) |          \
    ((((CONFIG_VERSION_VALUE & 0xFF) / 10) % 10) << 4) | \
    ((CONFIG_VERSION_VALUE & 0xFF) % 10))
 
