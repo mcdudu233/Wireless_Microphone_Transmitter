@@ -25,6 +25,7 @@
 #define WIFI_RECONNECT_MAX_DELAY 5000    // ms，保持后台重连而不重启整机
 #define WIFI_SOCKET_RETRY_DELAY 1000     // ms，获取IP后创建本地socket失败的重试间隔
 #define RF_STACK_RECOVERY_DELAY 5000     // ms，协议栈初始化失败后局部重建间隔
+#define RF_RECEIVER_LOST_TIMEOUT_MS 20000 // ms，接收器失联后退回 BLE 配对
 #define WIFI_IP_PROTOCOL 0xE9
 #define WIFI_NO_PORT 0
 #define WIFI_IP_HEAD_LEN 20

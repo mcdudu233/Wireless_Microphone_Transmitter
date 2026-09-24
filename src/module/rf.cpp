@@ -60,6 +60,9 @@ static uint32_t wifiReconnectAt = 0;
 static bool rfRecoveryPending = false;
 static RFMode rfRecoveryMode = RF_MODE_BLE;
 static uint32_t rfRecoveryAt = 0;
+// 仅由 RF 任务访问；WiFi 建链后以接收器的状态包确认刷新。
+static uint32_t wifiLastReceiverAckMs = 0;
+static bool wifiReceiverWatchActive = false;
 
 #ifdef BUILD_DEBUG
 struct RfDebugSnapshot
@@ -198,6 +201,13 @@ static bool wifi_receive(netbuf **buf)
   else if (err != ERR_OK)
   {
     LOGGER_WARN("WiFi Socket receive failed: %d", err);
+    return false;
+  }
+  // 只有接收器 AP 的网关地址可以确认存活，忽略其他来源的裸 IP 包。
+  if ((*buf)->addr.u_addr.ip4.addr != wifiGatewayIP)
+  {
+    netbuf_delete(*buf);
+    *buf = NULL;
     return false;
   }
   return true;
@@ -1301,6 +1311,30 @@ static void rf_schedule_stack_recovery(RFMode mode)
               static_cast<unsigned int>(mode), RF_STACK_RECOVERY_DELAY);
 }
 
+// 超时后回到上电状态。先停止采集并丢弃旧音频，避免下次配对播放断线前的片段。
+static void rf_return_to_pairing()
+{
+  LOGGER_WARN("Receiver not reachable for %u ms; returning to BLE pairing.",
+              RF_RECEIVER_LOST_TIMEOUT_MS);
+  audio::encoder::off();
+  config::status.audio.start = false;
+  audio::buffer::restart();
+  wifi_close();
+  xQueueReset(bleReceiveQueue);
+  config::status.rf.mode = RF_MODE_BLE;
+  config::status.rf.ssid[0] = '\0';
+  config::status.rf.password[0] = '\0';
+  wifiLastReceiverAckMs = 0;
+  wifiReceiverWatchActive = false;
+  codecInfoPending = true;
+  rfRecoveryPending = false;
+  if (!ble_open())
+  {
+    LOGGER_ERROR("BLE pairing restart failed; retrying local stack recovery.");
+    rf_schedule_stack_recovery(RF_MODE_BLE);
+  }
+}
+
 // 解析数据包
 static bool rf_receive_packet(const uint8_t *data, size_t len)
 {
@@ -1314,6 +1348,14 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
   // 服务器响应ACK
   case PACKET_TYPE_SERVER_ACK:
   {
+    if (len != sizeof(PacketType))
+    {
+      return false;
+    }
+    if (wifiReceiverWatchActive && wifi_is_connected())
+    {
+      wifiLastReceiverAckMs = millis();
+    }
     break;
   }
 
@@ -1379,6 +1421,9 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
         return false;
       }
       config::status.rf.mode = src->mode;
+      rfRecoveryPending = false;
+      wifiReceiverWatchActive = rf_mode_uses_wifi(src->mode);
+      wifiLastReceiverAckMs = wifiReceiverWatchActive ? millis() : 0;
       codecInfoPending = true;
       // BLE与WiFi LR固定48000Hz/16bit/单声道，切换后立即收敛本地格式，
       // 否则在收到接收端下一条音频配置前,编码器仍会按旧格式(如WIFI时代的192kHz)推送
@@ -1809,6 +1854,11 @@ static void rf_handle(void *arg)
           } while (netbuf_next(wifiReceiveBuffer) >= 0);
           netbuf_delete(wifiReceiveBuffer);
         }
+      }
+      if (wifiReceiverWatchActive &&
+          millis() - wifiLastReceiverAckMs >= RF_RECEIVER_LOST_TIMEOUT_MS)
+      {
+        rf_return_to_pairing();
       }
       break;
     }
