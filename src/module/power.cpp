@@ -18,8 +18,7 @@ static void power_handle(void *arg)
 {
   // 按钮状态
   bool buttonDown = false;
-  unsigned long buttonLastTime;
-  uint32_t buttonLastRGB;
+  unsigned long buttonLastTime = 0;
 
   // 电池状态
   bool batterySupply = false;
@@ -27,12 +26,6 @@ static void power_handle(void *arg)
   double batteryPercent = 100.0;
   uint8_t lowBatterySamples = 0;
   unsigned long batterySampleLastTime = millis() - 1000;
-  bool batteryNotify = false;
-  uint32_t batteryNotifyLastRGB;
-  bool batteryAlert = false;
-  uint32_t batteryAlertLastRGB;
-  uint8_t batteryAlertNumber = 0;
-  bool batteryAlertBool = 0;
 
   // 待机状态
   unsigned long waitLastTime = millis();
@@ -61,35 +54,14 @@ static void power_handle(void *arg)
     // 长按关机
     if (digitalRead(BUTTON_IO) == LOW)
     {
-      if (buttonDown)
-      {
-        if (nowTime - buttonLastTime > BUTTON_SHUTDOWN_TIME)
-        {
-          power::deepSleep();
-        }
-        else
-        {
-          // 颜色渐亮
-          uint8_t tmp = (uint8_t)((nowTime - buttonLastTime) * 1.0 / BUTTON_SHUTDOWN_TIME * 255);
-          led::rgb(tmp, 0, 0);
-        }
-      }
-      else
-      {
-        buttonDown = true;
-        buttonLastTime = millis();
-        // 显示按钮被按下的颜色
-        buttonLastRGB = led::getLastColor();
-      }
+      if (!buttonDown)
+        buttonLastTime = nowTime;
+      buttonDown = true;
+      if (nowTime - buttonLastTime > BUTTON_SHUTDOWN_TIME)
+        power::deepSleep();
     }
     else
-    {
-      if (buttonDown)
-      {
-        buttonDown = false;
-        led::rgb(buttonLastRGB);
-      }
-    }
+      buttonDown = false;
 
     // ADC 与温度按秒采样；充电时电量允许回升，避免一直锁在历史最低值。
     if (nowTime - batterySampleLastTime >= 1000)
@@ -112,92 +84,17 @@ static void power_handle(void *arg)
       }
     }
 
-    // 电量过低提示或者关机
-    if (batterySupply && !batteryCharging)
-    {
-      if (lowBatterySamples >= 3)
-      {
-        // 太低关机
-        power::deepSleep();
-      }
-      else if (batteryPercent <= BATTERY_ALERT_LOW_PERCENT)
-      {
-        // 太低警告
-        if (batteryAlert)
-        {
-          led::rgb(batteryAlertNumber, 0, 0);
-          if (batteryAlertBool)
-          {
-            batteryAlertNumber += BATTERY_ALERT_LOW_FREQUENCY;
-            if (batteryAlertNumber == 0xFF)
-            {
-              batteryAlertBool = false;
-            }
-          }
-          else
-          {
-            batteryAlertNumber -= BATTERY_ALERT_LOW_FREQUENCY;
-            if (batteryAlertNumber == 0x00)
-            {
-              batteryAlertBool = true;
-            }
-          }
-        }
-        else
-        {
-          if (batteryNotify)
-          {
-            led::rgb(batteryNotifyLastRGB);
-            batteryNotify = false;
-          }
-          batteryAlertLastRGB = led::getLastColor();
-          batteryAlertBool = true;
-          batteryAlertNumber = 0x00;
-          batteryAlert = true;
-        }
-      }
-      else if (batteryPercent <= BATTERY_NOTIFY_LOW_PERCENT)
-      {
-        // 太低提示
-        if (!batteryNotify)
-        {
-          if (batteryAlert)
-          {
-            led::rgb(batteryAlertLastRGB);
-            batteryAlert = false;
-          }
-          batteryNotifyLastRGB = led::getLastColor();
-          led::red();
-          batteryNotify = true;
-        }
-      }
-      else
-      {
-        if (batteryAlert)
-        {
-          led::rgb(batteryAlertLastRGB);
-          batteryAlert = false;
-        }
-        if (batteryNotify)
-        {
-          led::rgb(batteryNotifyLastRGB);
-          batteryNotify = false;
-        }
-      }
-    }
-    else
-    {
-      if (batteryAlert)
-      {
-        led::rgb(batteryAlertLastRGB);
-        batteryAlert = false;
-      }
-      if (batteryNotify)
-      {
-        led::rgb(batteryNotifyLastRGB);
-        batteryNotify = false;
-      }
-    }
+    // 电池过低时关机；灯效按当前状态统一计算，不再恢复可能过期的旧颜色。
+    if (batterySupply && !batteryCharging && lowBatterySamples >= 3)
+      power::deepSleep();
+
+    const bool onBattery = batterySupply && !batteryCharging;
+    const uint32_t heldMs = buttonDown ? std::min<uint32_t>(nowTime - buttonLastTime, BUTTON_SHUTDOWN_TIME) : 0;
+    const uint8_t shutdownProgress = static_cast<uint8_t>(heldMs * 255 / BUTTON_SHUTDOWN_TIME);
+    led::updateStatus(rf::isConnected(),
+                      onBattery && batteryPercent <= BATTERY_NOTIFY_LOW_PERCENT,
+                      onBattery && batteryPercent <= BATTERY_ALERT_LOW_PERCENT,
+                      buttonDown, shutdownProgress, nowTime);
   }
 }
 

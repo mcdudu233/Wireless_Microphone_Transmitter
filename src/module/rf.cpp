@@ -1078,7 +1078,6 @@ static void ble_stop_advertising()
 {
   if (bleIsAdvertising)
   {
-    led::black();
     ble_gap_adv_stop();
     bleIsAdvertising = false;
   }
@@ -1088,8 +1087,6 @@ static void ble_start_advertising()
 {
   if (!bleIsAdvertising)
   {
-    led::blue();
-
     struct ble_gap_adv_params adv_params;
     struct ble_hs_adv_fields fields;
     const char *name;
@@ -1388,6 +1385,7 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     if (config::status.rf.mode != src->mode)
     {
       const RFMode oldMode = config::status.rf.mode;
+      led::notifyHandover();
       // 先关闭原来的射频
       if (oldMode == RF_MODE_BLE)
       {

@@ -12,7 +12,6 @@
 #define BATTERY_MIN 3.6                 // 电池最低电压
 #define BATTERY_NOTIFY_LOW_PERCENT 20.0 // 电量提示过低百分比
 #define BATTERY_ALERT_LOW_PERCENT 5.0   // 电量警告过低百分比
-#define BATTERY_ALERT_LOW_FREQUENCY 5   // 电量警告片频率
 #define BATTERY_LOW_PERCENT 3.0         // 电量过低百分比
 
 #define ADC_BAT_IO GPIO_NUM_1
