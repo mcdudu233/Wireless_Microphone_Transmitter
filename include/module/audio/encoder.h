@@ -34,7 +34,7 @@ namespace audio::encoder
   void debug_log_snapshot();
 #endif
   void on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec, AudioMode mode, AudioGain gain,
-          bool lowLatency, bool dre);
+          bool lowLatency, bool dre, OpusSettings opus);
   void off();
   bool isOn();
 

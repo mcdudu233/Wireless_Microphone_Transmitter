@@ -6,7 +6,7 @@
 #define CONFIG_NAME "config"
 #define CONFIG_DATA_NAME "config"
 #define CONFIG_VERSION_NAME "version"
-#define CONFIG_VERSION_VALUE 0x0103 // 前两位大版本号 后两位小版本号（V1.3）
+#define CONFIG_VERSION_VALUE 0x0104 // 前两位大版本号 后两位小版本号（V1.4）
 
 // USB bcdDevice 用的 BCD 编码版本号，由 CONFIG_VERSION_VALUE 自动派生（大/小版本均限 0~99）
 // 修改版本号时只需修改 CONFIG_VERSION_VALUE，请勿单独改动此处
@@ -96,6 +96,33 @@ enum AudioCodec : uint8_t
   AUDIO_CODEC_OPUS = 2
 };
 
+enum OpusApplication : uint8_t
+{
+  OPUS_APPLICATION_AUDIO = 0,
+  OPUS_APPLICATION_VOIP = 1,
+  OPUS_APPLICATION_LOWDELAY = 2
+};
+
+struct __attribute__((packed)) OpusSettings
+{
+  uint32_t bitrate;
+  uint8_t complexity;
+  OpusApplication application;
+};
+
+inline constexpr OpusSettings opus_settings_default()
+{
+  return {192000, 2, OPUS_APPLICATION_AUDIO};
+}
+
+inline constexpr bool opus_settings_valid(OpusSettings settings)
+{
+  const uint32_t bitrate = settings.bitrate;
+  return (bitrate == 64000 || bitrate == 96000 || bitrate == 128000 ||
+          bitrate == 160000 || bitrate == 192000 || bitrate == 256000) &&
+         settings.complexity <= 10 && settings.application <= OPUS_APPLICATION_LOWDELAY;
+}
+
 inline constexpr bool audio_codec_supported(AudioCodec codec, AudioRate rate, AudioBit bit,
                                             AudioChannel channel)
 {
@@ -166,6 +193,7 @@ namespace config
       // PCM1822 MD1:动态范围增强DRE(芯片仅支持48kHz及以下,超限自动按关闭应用)
       bool dre = false;
     } audio;
+    OpusSettings opus = opus_settings_default();
   };
   extern StatusValue status;
 

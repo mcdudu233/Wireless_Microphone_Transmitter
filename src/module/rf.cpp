@@ -1441,7 +1441,8 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
                              config::status.audio.bit, config::status.audio.codec,
                              config::status.audio.mode,
                              config::status.audio.gain,
-                             config::status.audio.lowLatency, config::status.audio.dre);
+                             config::status.audio.lowLatency, config::status.audio.dre,
+                             config::status.opus);
           codecInfoPending = true;
         }
       }
@@ -1458,6 +1459,11 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     }
     LOGGER_INFO("RF get audio control.");
     ServerControlAudioPacket *src = &packet->packet.serverControlAudio;
+    if (!opus_settings_valid(src->opus))
+    {
+      LOGGER_WARN("RF rejected invalid Opus settings.");
+      return false;
+    }
     const AudioCodec requested_codec = src->codec;
     src->codec = audio_codec_fallback(src->codec, src->rate, src->bit, src->channel);
     if (src->codec != requested_codec)
@@ -1488,13 +1494,16 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     if (config::status.audio.channel != src->channel ||
         config::status.audio.rate != src->rate ||
         config::status.audio.bit != src->bit || config::status.audio.codec != src->codec ||
-        config::status.audio.lowLatency != src->lowLatency || config::status.audio.dre != src->dre)
+        config::status.audio.lowLatency != src->lowLatency || config::status.audio.dre != src->dre ||
+        config::status.opus.bitrate != src->opus.bitrate ||
+        config::status.opus.complexity != src->opus.complexity ||
+        config::status.opus.application != src->opus.application)
     {
       if (audio::encoder::isOn())
       {
         audio::encoder::on(src->channel, src->rate, src->bit, src->codec,
                            config::status.audio.mode, config::status.audio.gain,
-                           src->lowLatency, src->dre);
+                           src->lowLatency, src->dre, src->opus);
         codecInfoPending = true;
       }
       config::status.audio.channel = src->channel;
@@ -1503,6 +1512,7 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
       config::status.audio.codec = src->codec;
       config::status.audio.lowLatency = src->lowLatency;
       config::status.audio.dre = src->dre;
+      config::status.opus = src->opus;
     }
     // 音频模式改变
     if (config::status.audio.mode != src->mode)
@@ -1529,7 +1539,8 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
         audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
                            config::status.audio.bit, config::status.audio.codec,
                            config::status.audio.mode, config::status.audio.gain,
-                           config::status.audio.lowLatency, config::status.audio.dre);
+                           config::status.audio.lowLatency, config::status.audio.dre,
+                           config::status.opus);
         codecInfoPending = true;
       }
       else

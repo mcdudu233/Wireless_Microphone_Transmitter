@@ -96,7 +96,8 @@ static void closeCodecLocked()
   codec_output_size = 0;
 }
 
-static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, AudioChannel channel)
+static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, AudioChannel channel,
+                            OpusSettings opus)
 {
   closeCodecLocked();
   memset(&codec_info, 0, sizeof(codec_info));
@@ -107,6 +108,8 @@ static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, Audi
   i2s_codec = codec;
 
   if (!audio_codec_supported(codec, rate, bit, channel))
+    return false;
+  if (codec == AUDIO_CODEC_OPUS && !opus_settings_valid(opus))
     return false;
   if (codec == AUDIO_CODEC_NONE)
   {
@@ -135,14 +138,14 @@ static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, Audi
     cfg.sample_rate = static_cast<int>(rate);
     cfg.channel = static_cast<int>(channel);
     cfg.bits_per_sample = static_cast<int>(bit);
-    // 双声道音乐避免自动码率、最低复杂度和极低延迟调校叠加造成的水声伪影。
-    // 192kbps 仍远低于 48kHz/16bit 双声道 PCM 的 1536kbps，且单帧约 120 字节。
-    const bool stereo = channel == AUDIO_CHANNEL_STEREO;
-    cfg.bitrate = stereo ? 192000 : ESP_OPUS_BITRATE_AUTO;
+    cfg.bitrate = static_cast<int>(opus.bitrate);
     cfg.frame_duration = ESP_OPUS_ENC_FRAME_DURATION_5_MS;
-    cfg.application_mode = stereo ? ESP_OPUS_ENC_APPLICATION_AUDIO
-                                  : ESP_OPUS_ENC_APPLICATION_LOWDELAY;
-    cfg.complexity = stereo ? 2 : 0;
+    cfg.application_mode = opus.application == OPUS_APPLICATION_VOIP
+                               ? ESP_OPUS_ENC_APPLICATION_VOIP
+                               : opus.application == OPUS_APPLICATION_LOWDELAY
+                                     ? ESP_OPUS_ENC_APPLICATION_LOWDELAY
+                                     : ESP_OPUS_ENC_APPLICATION_AUDIO;
+    cfg.complexity = opus.complexity;
     cfg.enable_fec = false;
     cfg.enable_dtx = false;
     cfg.enable_vbr = true;
@@ -938,7 +941,8 @@ void audio::encoder::setup()
 }
 
 void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec,
-                        AudioMode mode, AudioGain gain, bool lowLatency, bool dre)
+                        AudioMode mode, AudioGain gain, bool lowLatency, bool dre,
+                        OpusSettings opus)
 {
   if (encoder_mutex == NULL || !encoderControlTake())
   {
@@ -1055,7 +1059,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
       return;
     }
   }
-  if (!openCodecLocked(codec, rate, bit, channel))
+  if (!openCodecLocked(codec, rate, bit, channel, opus))
   {
     LOGGER_WARN("Audio Encoder cannot configure codec %u.", static_cast<unsigned int>(codec));
     encoderOffLocked(false);

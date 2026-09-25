@@ -85,7 +85,9 @@ struct __attribute__((packed)) ServerControlAudioPacket
   AudioGain gain;
   bool lowLatency; // PCM1822 MD0:低延迟滤波器(仅96kHz及以下生效)
   bool dre;        // PCM1822 MD1:动态范围增强DRE(仅48kHz及以下生效)
+  OpusSettings opus;
 };
+static_assert(sizeof(OpusSettings) == 6, "Opus settings wire format changed");
 static_assert(sizeof(ClientStatusPacket) == 5, "Client status wire format changed");
 
 // WIFI传输包
