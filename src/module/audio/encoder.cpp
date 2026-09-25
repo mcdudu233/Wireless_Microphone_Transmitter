@@ -135,16 +135,30 @@ static bool openCodecLocked(AudioCodec codec, AudioRate rate, AudioBit bit, Audi
     cfg.sample_rate = static_cast<int>(rate);
     cfg.channel = static_cast<int>(channel);
     cfg.bits_per_sample = static_cast<int>(bit);
-    cfg.bitrate = ESP_OPUS_BITRATE_AUTO;
+    // 双声道音乐避免自动码率、最低复杂度和极低延迟调校叠加造成的水声伪影。
+    // 192kbps 仍远低于 48kHz/16bit 双声道 PCM 的 1536kbps，且单帧约 120 字节。
+    const bool stereo = channel == AUDIO_CHANNEL_STEREO;
+    cfg.bitrate = stereo ? 192000 : ESP_OPUS_BITRATE_AUTO;
     cfg.frame_duration = ESP_OPUS_ENC_FRAME_DURATION_5_MS;
-    cfg.application_mode = ESP_OPUS_ENC_APPLICATION_LOWDELAY;
-    cfg.complexity = 0;
+    cfg.application_mode = stereo ? ESP_OPUS_ENC_APPLICATION_AUDIO
+                                  : ESP_OPUS_ENC_APPLICATION_LOWDELAY;
+    cfg.complexity = stereo ? 2 : 0;
     cfg.enable_fec = false;
     cfg.enable_dtx = false;
     cfg.enable_vbr = true;
     result = esp_opus_enc_open(&cfg, sizeof(cfg), &codec_handle);
     if (result == ESP_AUDIO_ERR_OK)
+    {
       result = esp_opus_enc_get_frame_size(codec_handle, &input_size, &output_size);
+      if (result == ESP_AUDIO_ERR_OK)
+      {
+        esp_audio_enc_info_t info = {};
+        if (esp_opus_enc_get_info(codec_handle, &info) == ESP_AUDIO_ERR_OK)
+          LOGGER_INFO("Opus encoder: %uch bitrate=%lubps complexity=%d mode=%d.",
+                      static_cast<unsigned int>(channel), static_cast<unsigned long>(info.bitrate),
+                      cfg.complexity, static_cast<int>(cfg.application_mode));
+      }
+    }
   }
   const uint32_t expected_input = static_cast<uint32_t>(rate) * static_cast<uint32_t>(bit) *
                                   static_cast<uint32_t>(channel) * AUDIO_ENCODER_POLLING_CYCLE / 8000U;
