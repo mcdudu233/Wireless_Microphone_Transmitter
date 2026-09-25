@@ -241,18 +241,18 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
   if (linkEffect == LinkEffect::CONNECTED)
   {
     // 连接成功双闪，沿用对应模式的色相。
-    showMode(mode, effectElapsed < 120 || effectElapsed >= 220 ? 210 : 20);
+    showMode(mode, effectElapsed < 120 || effectElapsed >= 220 ? 165 : 0);
     return;
   }
   if (linkEffect == LinkEffect::LOST)
   {
     // 掉线双闪比成功提示更慢，结束后接续当前等待或重连节奏。
-    showMode(mode, effectElapsed < 200 || effectElapsed >= 350 ? 230 : 15);
+    showMode(mode, effectElapsed < 200 || effectElapsed >= 350 ? 190 : 0);
     return;
   }
   if (linkEffect == LinkEffect::LOST_PENDING)
   {
-    showMode(mode, 48);
+    black();
     return;
   }
 
@@ -264,15 +264,15 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
     break;
   case LinkPhase::CONNECTING:
   {
-    // 每 1.5 秒三次短闪，和缓慢呼吸、已连接常亮明显不同。
+    // 每 1.5 秒三次短闪，和缓慢呼吸、已连接低频短闪明显不同。
     const uint32_t pulse = phaseElapsed % 1500;
     showMode(mode, pulse < 140 || (pulse >= 240 && pulse < 380) ||
-                           (pulse >= 480 && pulse < 620) ? 210 : 22);
+                           (pulse >= 480 && pulse < 620) ? 165 : 0);
     break;
   }
   case LinkPhase::CONNECTED:
-    // 低亮常亮可直接辨认模式，每 4 秒短暂提亮一次。
-    showMode(mode, phaseElapsed % 4000 >= 3910 ? 135 : 48);
+    // 连接后熄灭，仅每 4 秒用当前模式色轻闪一次；不再持续亮灯或突然提亮。
+    showMode(mode, phaseElapsed % 4000 >= 3920 ? 75 : 0);
     break;
   }
 }
