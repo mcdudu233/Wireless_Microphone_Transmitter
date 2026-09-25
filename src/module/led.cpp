@@ -8,10 +8,12 @@ static LiteLED strip(LED_STRIP_WS2812, false);
 static rgb_t lastRGB;
 static std::atomic<uint32_t> handoverSequence{0};
 static std::atomic<uint8_t> radioState{static_cast<uint8_t>(RF_MODE_BLE) << 2};
+static std::atomic<uint8_t> queuedStartupCue{0};
 
 enum class LinkEffect : uint8_t
 {
   NONE,
+  CONNECTED_PENDING,
   CONNECTED,
   LOST_PENDING,
   LOST,
@@ -27,6 +29,8 @@ static uint32_t linkEffectTime = 0;
 static uint32_t phaseTime = 0;
 static uint32_t lastStatusRenderTime = 0;
 static LinkEffect linkEffect = LinkEffect::NONE;
+static uint8_t startupCue = 0;
+static uint32_t startupCueTime = 0;
 
 // 四种模式均使用固定色相；状态只改变节奏与亮度，避免同一颜色表示不同模式。
 static rgb_t modeColor(RFMode mode, uint8_t intensity)
@@ -143,12 +147,28 @@ void led::setRadioPhase(LinkPhase phase)
                                              std::memory_order_relaxed));
 }
 
+void led::queuePowerOnCue()
+{
+  queuedStartupCue.store(1, std::memory_order_release);
+}
+
+void led::queueBootWarningCue()
+{
+  queuedStartupCue.store(2, std::memory_order_release);
+}
+
 void led::updateStatus(bool batteryLow, bool batteryCritical,
                        bool shutdownHeld, uint8_t shutdownProgress, uint32_t nowMs)
 {
   const uint8_t state = radioState.load(std::memory_order_acquire);
   const RFMode mode = static_cast<RFMode>(state >> 2);
   const LinkPhase phase = static_cast<LinkPhase>(state & 0x03);
+  const uint8_t newCue = queuedStartupCue.exchange(0, std::memory_order_acq_rel);
+  if (newCue != 0)
+  {
+    startupCue = newCue;
+    startupCueTime = nowMs;
+  }
   const uint32_t handover = handoverSequence.load(std::memory_order_relaxed);
   if (handover != seenHandoverSequence)
   {
@@ -167,13 +187,16 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
     lastPhase = phase;
     linkEffectTime = nowMs;
     phaseTime = nowMs;
+    // RF 可能在电源任务首次刷新前已经建链，仍只播放一次最终确认。
+    if (phase == LinkPhase::CONNECTED)
+      linkEffect = LinkEffect::CONNECTED_PENDING;
   }
   else if (mode != lastMode)
   {
     // 主动切换协议时直接显示目标模式的连接灯效，不报告旧链路丢失。
     lastMode = mode;
     lastPhase = phase;
-    linkEffect = phase == LinkPhase::CONNECTED ? LinkEffect::CONNECTED : LinkEffect::NONE;
+    linkEffect = phase == LinkPhase::CONNECTED ? LinkEffect::CONNECTED_PENDING : LinkEffect::NONE;
     handoverPending = false;
     linkEffectTime = nowMs;
     phaseTime = nowMs;
@@ -183,7 +206,7 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
     if (phase == LinkPhase::CONNECTED)
     {
       // 250ms 内恢复的瞬断保持正常灯效，不重复播放成功双闪。
-      linkEffect = linkEffect == LinkEffect::LOST_PENDING ? LinkEffect::NONE : LinkEffect::CONNECTED;
+      linkEffect = linkEffect == LinkEffect::LOST_PENDING ? LinkEffect::NONE : LinkEffect::CONNECTED_PENDING;
       handoverPending = false;
     }
     else if (lastPhase == LinkPhase::CONNECTED)
@@ -204,6 +227,13 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
     linkEffect = LinkEffect::LOST;
     linkEffectTime = nowMs;
   }
+  // BLE 配对可能紧接着切到 WiFi；等待状态稳定后才确认，途中切换会取消提示。
+  const uint32_t confirmDelay = mode == RF_MODE_BLE ? 900U : 400U;
+  if (linkEffect == LinkEffect::CONNECTED_PENDING && nowMs - linkEffectTime >= confirmDelay)
+  {
+    linkEffect = LinkEffect::CONNECTED;
+    linkEffectTime = nowMs;
+  }
   if (linkEffect == LinkEffect::LOST && nowMs - linkEffectTime >= 550)
   {
     linkEffect = LinkEffect::NONE;
@@ -214,6 +244,10 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
     linkEffect = LinkEffect::NONE;
     phaseTime = nowMs;
   }
+  if (startupCue != 0 && (mode != RF_MODE_BLE || phase != LinkPhase::WAITING ||
+                          linkEffect != LinkEffect::NONE ||
+                          nowMs - startupCueTime >= (startupCue == 1 ? 400U : 3000U)))
+    startupCue = 0;
 
   // 限制 WS2812 刷新频率，给同核音频采集任务留下处理时间。
   if (nowMs - lastStatusRenderTime < 30)
@@ -237,7 +271,27 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
     return;
   }
 
+  if (startupCue == 1)
+  {
+    const uint32_t elapsed = nowMs - startupCueTime;
+    if (elapsed < 100 || (elapsed >= 200 && elapsed < 300))
+      rgb(0, 140, 0);
+    else
+      black();
+    return;
+  }
+  if (startupCue == 2)
+  {
+    rgb(55, 0, 0);
+    return;
+  }
+
   const uint32_t effectElapsed = nowMs - linkEffectTime;
+  if (linkEffect == LinkEffect::CONNECTED_PENDING)
+  {
+    black();
+    return;
+  }
   if (linkEffect == LinkEffect::CONNECTED)
   {
     // 连接成功双闪，沿用对应模式的色相。
@@ -263,13 +317,9 @@ void led::updateStatus(bool batteryLow, bool batteryCritical,
     showMode(mode, breathe(phaseElapsed, 2400, 15, 170));
     break;
   case LinkPhase::CONNECTING:
-  {
-    // 每 1.5 秒三次短闪，和缓慢呼吸、已连接低频短闪明显不同。
-    const uint32_t pulse = phaseElapsed % 1500;
-    showMode(mode, pulse < 140 || (pulse >= 240 && pulse < 380) ||
-                           (pulse >= 480 && pulse < 620) ? 165 : 0);
+    // 柔和模式色表示建链中，不重复闪烁；连接成功后由确认双闪接管。
+    showMode(mode, 25);
     break;
-  }
   case LinkPhase::CONNECTED:
     // 连接后熄灭，仅每 4 秒用当前模式色轻闪一次；不再持续亮灯或突然提亮。
     showMode(mode, phaseElapsed % 4000 >= 3920 ? 75 : 0);

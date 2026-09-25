@@ -141,15 +141,9 @@ static void wakeUp()
       }
       delay(1);
     }
-    // 闪烁提示并深睡
-    for (uint8_t i = 0; i < 2; i++)
-    {
-      led::black();
-      delay(100);
-      led::green();
-      delay(100);
-    }
-    led::green();
+    // 开机确认由电源任务异步播放，让 RF 立即开始初始化。
+    led::black();
+    led::queuePowerOnCue();
     LOGGER_INFO("Power wake up from button.");
     break;
   }
@@ -164,7 +158,7 @@ static void wakeUp()
   default:
   {
     led::red();
-    delay(3000);
+    led::queueBootWarningCue();
     LOGGER_WARN("Power unknow wake up for %d.", esp_sleep_get_wakeup_cause());
     break;
   }

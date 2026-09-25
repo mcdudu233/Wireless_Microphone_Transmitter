@@ -32,6 +32,9 @@ namespace led
   // RF 回调只发布状态，不直接驱动灯珠；电源任务是唯一的常规灯光写入者。
   void setRadioState(RFMode mode, LinkPhase phase);
   void setRadioPhase(LinkPhase phase);
+  // 开机/异常复位提示由灯光任务播放，不延后 RF 初始化。
+  void queuePowerOnCue();
+  void queueBootWarningCue();
   void updateStatus(bool batteryLow, bool batteryCritical,
                     bool shutdownHeld, uint8_t shutdownProgress, uint32_t nowMs);
   // RF 模式主动切换时忽略预期的旧链路断开（可从 RF 任务调用）。
