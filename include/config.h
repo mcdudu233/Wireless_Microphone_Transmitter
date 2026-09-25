@@ -112,7 +112,7 @@ struct __attribute__((packed)) OpusSettings
 
 inline constexpr OpusSettings opus_settings_default()
 {
-  return {192000, 2, OPUS_APPLICATION_AUDIO};
+  return {128000, 2, OPUS_APPLICATION_AUDIO};
 }
 
 inline constexpr bool opus_settings_valid(OpusSettings settings)
@@ -120,7 +120,7 @@ inline constexpr bool opus_settings_valid(OpusSettings settings)
   const uint32_t bitrate = settings.bitrate;
   return (bitrate == 64000 || bitrate == 96000 || bitrate == 128000 ||
           bitrate == 160000 || bitrate == 192000 || bitrate == 256000) &&
-         settings.complexity <= 10 && settings.application <= OPUS_APPLICATION_LOWDELAY;
+         settings.complexity <= 5 && settings.application <= OPUS_APPLICATION_LOWDELAY;
 }
 
 inline constexpr bool audio_codec_supported(AudioCodec codec, AudioRate rate, AudioBit bit,
