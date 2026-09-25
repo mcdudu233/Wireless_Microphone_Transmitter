@@ -364,6 +364,7 @@ static void wifi_service()
     if (opened)
     {
       codecInfoPending = true;
+      led::setRadioPhase(led::LinkPhase::CONNECTED);
       LOGGER_INFO("WiFi link is ready for local IP %d.%d.%d.%d, gateway IP %d.%d.%d.%d.",
                   ((uint8_t *)&localIP)[0], ((uint8_t *)&localIP)[1],
                   ((uint8_t *)&localIP)[2], ((uint8_t *)&localIP)[3],
@@ -417,6 +418,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         const wifi_event_sta_disconnected_t *disconnected =
             static_cast<const wifi_event_sta_disconnected_t *>(event_data);
         const uint32_t delay = wifi_schedule_reconnect();
+        led::setRadioPhase(led::LinkPhase::CONNECTING);
         LOGGER_WARN("WiFi disconnected from AP: reason=%u; reconnect in %lums.",
                     disconnected != nullptr ? static_cast<unsigned int>(disconnected->reason) : 0,
                     static_cast<unsigned long>(delay));
@@ -456,13 +458,17 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     // STA 丢失 IP 地址事件
     case IP_EVENT_STA_LOST_IP:
     {
+      bool active = false;
       portENTER_CRITICAL(&wifiStateMux);
       if (wifiIsOpen && !wifiIsClosing)
       {
         wifiSocketClosePending = true;
         wifiLinkState = WifiLinkState::CONNECTING;
+        active = true;
       }
       portEXIT_CRITICAL(&wifiStateMux);
+      if (active)
+        led::setRadioPhase(led::LinkPhase::CONNECTING);
       LOGGER_INFO("WiFi lost IP.");
       break;
     }
@@ -685,7 +691,7 @@ extern "C" void ble_store_config_init(void);
 static bool bleIsOpen = false;
 static bool bleIsClosing = false;
 static bool bleIsAdvertising = false;
-static uint16_t bleConnectionHandle = 0;
+static uint16_t bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
 static ble_l2cap_chan *bleChannel = NULL;
 // CoC发送状态由RF任务和NimBLE主机任务共同访问，必须同步，避免丢失UNSTALLED唤醒。
 static portMUX_TYPE bleTxStateMux = portMUX_INITIALIZER_UNLOCKED;
@@ -797,6 +803,8 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
       {
         bleChannel = event->connect.chan;
         ble_tx_reset_transport_state();
+        if (!bleIsClosing && bleIsOpen)
+          led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTED);
         // 记录协商结果(吞吐诊断:对端COC MTU应为4096,即信用=9)
         LOGGER_INFO("BLE channel connected, our_mtu: %d, peer_mtu: %d, our_mps: %d, peer_mps: %d",
                     chan_info.our_coc_mtu, chan_info.peer_coc_mtu,
@@ -824,6 +832,9 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
     {
       bleChannel = NULL;
       ble_tx_reset_transport_state();
+      if (!bleIsClosing && bleIsOpen)
+        led::setRadioState(RF_MODE_BLE, bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE
+                                           ? led::LinkPhase::WAITING : led::LinkPhase::CONNECTING);
       LOGGER_INFO("BLE channel disconnected.");
     }
     break;
@@ -927,6 +938,8 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
 
       // 连接成功
       bleConnectionHandle = event->connect.conn_handle;
+      if (!bleIsClosing && bleIsOpen)
+        led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
       // 创建 L2CAP 服务器
       rc = ble_l2cap_create_server(BLE_L2CAP_PSM, BLE_L2CAP_MTU, ble_l2cap_handler, NULL);
 
@@ -965,6 +978,7 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
     ble_tx_reset_transport_state();
     if (!bleIsClosing && bleIsOpen)
     {
+      led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
       ble_start_advertising();
     }
     LOGGER_INFO("BLE disconnected. reason=%d", event->disconnect.reason);
@@ -1013,8 +1027,8 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
   case BLE_GAP_EVENT_ADV_COMPLETE:
   {
     bleIsAdvertising = false;
-    // 主动关闭协议栈时也会产生ADV_COMPLETE，不能在清理过程中重启广告。
-    if (!bleIsClosing && bleIsOpen)
+    // 主动关闭协议栈或已建立 GAP 连接时不能重启广告。
+    if (!bleIsClosing && bleIsOpen && bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE)
     {
       ble_start_advertising();
       LOGGER_INFO("BLE restart to advertising!");
@@ -1038,6 +1052,8 @@ static void ble_on_reset(int reason)
   bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
   bleChannel = NULL;
   ble_tx_reset_transport_state();
+  if (!bleIsClosing && bleIsOpen)
+    led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
   // NimBLE会自行重新同步并调用ble_on_sync，保留打开状态以完成局部恢复。
 }
 
@@ -1085,7 +1101,7 @@ static void ble_stop_advertising()
 
 static void ble_start_advertising()
 {
-  if (!bleIsAdvertising)
+  if (!bleIsAdvertising && bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE)
   {
     struct ble_gap_adv_params adv_params;
     struct ble_hs_adv_fields fields;
@@ -1133,6 +1149,7 @@ static void ble_start_advertising()
     }
 
     bleIsAdvertising = true;
+    led::setRadioState(RF_MODE_BLE, led::LinkPhase::WAITING);
   }
 }
 
@@ -1175,6 +1192,7 @@ static bool ble_close()
 
 static bool ble_open()
 {
+  led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
   if (bleIsOpen)
   {
     ble_close();
@@ -1316,6 +1334,7 @@ static void rf_return_to_pairing()
   audio::encoder::off();
   config::status.audio.start = false;
   audio::buffer::restart();
+  led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
   wifi_close();
   xQueueReset(bleReceiveQueue);
   config::status.rf.mode = RF_MODE_BLE;
@@ -1386,11 +1405,14 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     {
       const RFMode oldMode = config::status.rf.mode;
       led::notifyHandover();
+      led::setRadioState(src->mode, led::LinkPhase::CONNECTING);
       // 先关闭原来的射频
       if (oldMode == RF_MODE_BLE)
       {
         if (!ble_close())
         {
+          led::setRadioState(oldMode, rf::isConnected() ? led::LinkPhase::CONNECTED
+                                                        : led::LinkPhase::WAITING);
           LOGGER_WARN("RF switch aborted, BLE close failed.");
           return false; // 旧协议栈仍在运行,保持原模式
         }
@@ -1416,6 +1438,8 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
           LOGGER_ERROR("RF rollback failed; keeping system alive for local recovery.");
           rf_schedule_stack_recovery(oldMode);
         }
+        led::setRadioState(oldMode, oldMode == RF_MODE_BLE ? led::LinkPhase::WAITING
+                                                            : led::LinkPhase::CONNECTING);
         return false;
       }
       config::status.rf.mode = src->mode;

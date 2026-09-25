@@ -91,8 +91,7 @@ static void power_handle(void *arg)
     const bool onBattery = batterySupply && !batteryCharging;
     const uint32_t heldMs = buttonDown ? std::min<uint32_t>(nowTime - buttonLastTime, BUTTON_SHUTDOWN_TIME) : 0;
     const uint8_t shutdownProgress = static_cast<uint8_t>(heldMs * 255 / BUTTON_SHUTDOWN_TIME);
-    led::updateStatus(rf::isConnected(),
-                      onBattery && batteryPercent <= BATTERY_NOTIFY_LOW_PERCENT,
+    led::updateStatus(onBattery && batteryPercent <= BATTERY_NOTIFY_LOW_PERCENT,
                       onBattery && batteryPercent <= BATTERY_ALERT_LOW_PERCENT,
                       buttonDown, shutdownProgress, nowTime);
   }
