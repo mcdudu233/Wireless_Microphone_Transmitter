@@ -110,6 +110,18 @@ void config::setup()
       prefs.putUShort(CONFIG_VERSION_NAME, CONFIG_VERSION_VALUE);
       prefs.putBytes(CONFIG_DATA_NAME, &config, sizeof(ConfigValue));
     }
+    else if (stored_version == 0x0104)
+    {
+      // v2.0 与 v1.4 配置布局完全一致，升级时保留用户已有设置，仅更新版本号
+      ConfigValue old_config{};
+      if (prefs.getBytesLength(CONFIG_DATA_NAME) == sizeof(old_config) &&
+          prefs.getBytes(CONFIG_DATA_NAME, &old_config, sizeof(old_config)) == sizeof(old_config))
+      {
+        config = old_config;
+      }
+      prefs.putUShort(CONFIG_VERSION_NAME, CONFIG_VERSION_VALUE);
+      prefs.putBytes(CONFIG_DATA_NAME, &config, sizeof(ConfigValue));
+    }
     else if (stored_version != CONFIG_VERSION_VALUE)
     {
       // 版本不一致重置配置
