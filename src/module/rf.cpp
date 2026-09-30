@@ -1792,9 +1792,10 @@ static void rf_handle(void *arg)
             // 避免紧跟音频包再次ble_l2cap_send触发EBUSY(rc=15)。
             bleStatusPacket->type = PACKET_TYPE_CLIENT_STATUS;
             bleStatusPacket->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
-            bleStatusPacket->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
+            const power::BatteryStatus battery = power::getBatteryStatus();
+            bleStatusPacket->packet.clientStatus.battery = battery.percent;
             bleStatusPacket->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
-            bleStatusPacket->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
+            bleStatusPacket->packet.clientStatus.charging = battery.charging ? 1 : 0;
             bleStatusPacket->packet.clientStatus.timing = config::status.rf.timing;
             bleStatusPacket->packet.clientStatus.gain = audio::encoder::isOn()
                                                            ? audio::encoder::getGain()
@@ -1959,9 +1960,10 @@ static void rf_handle(void *arg)
             {
               packet->type = PACKET_TYPE_CLIENT_STATUS;
               packet->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
-              packet->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
+              const power::BatteryStatus battery = power::getBatteryStatus();
+              packet->packet.clientStatus.battery = battery.percent;
               packet->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
-              packet->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
+              packet->packet.clientStatus.charging = battery.charging ? 1 : 0;
               packet->packet.clientStatus.timing = config::status.rf.timing;
               // 编码器未启动(仅配对未推流)时上报命令增益,即接收端配置的初始增益
               packet->packet.clientStatus.gain = audio::encoder::isOn()

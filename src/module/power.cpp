@@ -7,12 +7,52 @@
 #include "driver/rtc_io.h"
 #include "driver/temperature_sensor.h"
 #include "esp_sleep.h"
+#include "freertos/FreeRTOS.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 
 static temperature_sensor_handle_t cpuTemperatureSensor = nullptr;
 static std::atomic<int8_t> cpuTemperatureCelsius{INT8_MIN};
+static power::battery::Monitor batteryMonitor;
+static portMUX_TYPE chargingEdgeMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t chargingEdges = 0;
+static std::atomic<uint32_t> batteryStatus{power::battery::UNAVAILABLE};
+static std::atomic<uint32_t> batteryVoltages{0};
+
+static void ARDUINO_ISR_ATTR charging_edge()
+{
+  portENTER_CRITICAL_ISR(&chargingEdgeMux);
+  ++chargingEdges;
+  portEXIT_CRITICAL_ISR(&chargingEdgeMux);
+}
+
+static void battery_sample(uint32_t now)
+{
+  uint32_t vccMv = 0;
+  uint32_t batMv = 0;
+  for (uint8_t i = 0; i < 4; ++i)
+  {
+    vccMv += analogReadMilliVolts(ADC_VCC_IO);
+    batMv += analogReadMilliVolts(ADC_BAT_IO);
+  }
+  vccMv = vccMv * 3 / 4;
+  batMv = batMv * 2 / 4;
+  // 旧固件可能在未充满时强行校准到 4.2V；只接受合理的小偏移。
+  const float bias = config::config.battery.bias;
+  const int16_t biasMv = config::config.battery.isCorrected && std::isfinite(bias) && std::fabs(bias) <= 0.15f
+                            ? static_cast<int16_t>(std::lround(bias * 1000)) : 0;
+  portENTER_CRITICAL(&chargingEdgeMux);
+  const uint32_t edges = chargingEdges;
+  portEXIT_CRITICAL(&chargingEdgeMux);
+  const power::BatteryStatus state = batteryMonitor.update(
+      now, static_cast<uint16_t>(vccMv), static_cast<uint16_t>(batMv),
+      digitalRead(CHARGING_IO) == LOW, edges, biasMv,
+      static_cast<uint16_t>(BATTERY_MIN * 1000), static_cast<uint16_t>(BATTERY_MAX * 1000));
+  batteryVoltages.store((vccMv << 16) | batMv, std::memory_order_relaxed);
+  batteryStatus.store(uint32_t(state.percent) | (uint32_t(state.usbSupply) << 8) |
+                          (uint32_t(state.charging) << 9), std::memory_order_release);
+}
 
 static void power_handle(void *arg)
 {
@@ -21,17 +61,12 @@ static void power_handle(void *arg)
   unsigned long buttonLastTime = 0;
 
   // 电池状态
-  bool batterySupply = false;
-  bool batteryCharging = false;
-  double batteryPercent = 100.0;
   uint8_t lowBatterySamples = 0;
-  unsigned long batterySampleLastTime = millis() - 1000;
+  unsigned long batterySampleLastTime = millis() - 100;
+  unsigned long temperatureSampleLastTime = millis() - 1000;
 
   // 待机状态
   unsigned long waitLastTime = millis();
-
-  // 等待一会才启动
-  delay(1000);
 
   TickType_t xLastWakeTime = xTaskGetTickCount();
   const TickType_t xFrequency = pdMS_TO_TICKS(TASK_POWER_PERIOD);
@@ -64,15 +99,18 @@ static void power_handle(void *arg)
     else
       buttonDown = false;
 
-    // ADC 与温度按秒采样；充电时电量允许回升，避免一直锁在历史最低值。
-    if (nowTime - batterySampleLastTime >= 1000)
+    // 只有电源任务读 ADC。RF/系统监控读取缓存，不再并发采样和拼接瞬时状态。
+    if (nowTime - batterySampleLastTime >= 100)
     {
       batterySampleLastTime = nowTime;
-      batterySupply = power::isBATSupply();
-      batteryCharging = !batterySupply && digitalRead(CHARGING_IO) == LOW;
-      batteryPercent = power::getBATPercent();
-      lowBatterySamples = batterySupply && !batteryCharging &&
-                                  batteryPercent <= BATTERY_LOW_PERCENT
+      battery_sample(nowTime);
+    }
+    const power::BatteryStatus battery = power::getBatteryStatus();
+    if (nowTime - temperatureSampleLastTime >= 1000)
+    {
+      temperatureSampleLastTime = nowTime;
+      lowBatterySamples = battery.hasBattery() && !battery.usbSupply &&
+                                  battery.percent <= BATTERY_LOW_PERCENT
                               ? (uint8_t)std::min<int>(lowBatterySamples + 1, 3)
                               : 0;
       if (cpuTemperatureSensor != nullptr)
@@ -86,14 +124,14 @@ static void power_handle(void *arg)
     }
 
     // 电池过低时关机；灯效按当前状态统一计算，不再恢复可能过期的旧颜色。
-    if (batterySupply && !batteryCharging && lowBatterySamples >= 3)
+    if (!battery.usbSupply && battery.hasBattery() && lowBatterySamples >= 3)
       power::deepSleep();
 
-    const bool onBattery = batterySupply && !batteryCharging;
+    const bool onBattery = !battery.usbSupply && battery.hasBattery();
     const uint32_t heldMs = buttonDown ? std::min<uint32_t>(nowTime - buttonLastTime, BUTTON_SHUTDOWN_TIME) : 0;
     const uint8_t shutdownProgress = static_cast<uint8_t>(heldMs * 255 / BUTTON_SHUTDOWN_TIME);
-    led::updateStatus(onBattery && batteryPercent <= BATTERY_NOTIFY_LOW_PERCENT,
-                      onBattery && batteryPercent <= BATTERY_ALERT_LOW_PERCENT,
+    led::updateStatus(onBattery && battery.percent <= BATTERY_NOTIFY_LOW_PERCENT,
+                      onBattery && battery.percent <= BATTERY_ALERT_LOW_PERCENT,
                       buttonDown, shutdownProgress, nowTime);
   }
 }
@@ -114,7 +152,8 @@ static void wakeUp()
     if (power::isBATSupply())
     {
       // 检测电量是否充足
-      if (power::getBATPercent() <= BATTERY_LOW_PERCENT)
+      const power::BatteryStatus battery = power::getBatteryStatus();
+      if (battery.hasBattery() && battery.percent <= BATTERY_LOW_PERCENT)
       {
         for (uint8_t i = 0; i < 2; i++)
         {
@@ -215,6 +254,9 @@ void power::setup()
   // 衰减 0~3100mV
   analogSetAttenuation(ADC_11db);
 
+  attachInterrupt(CHARGING_IO, charging_edge, CHANGE);
+  battery_sample(millis());
+
   // 检查唤醒状态
   wakeUp();
 
@@ -239,54 +281,39 @@ void power::setup()
 
 double power::getVCCVoltage()
 {
-  return analogReadMilliVolts(ADC_VCC_IO) / 1000.0 * 3.0;
+  return (batteryVoltages.load(std::memory_order_relaxed) >> 16) / 1000.0;
 }
 
 double power::getBATVoltage()
 {
-  return analogReadMilliVolts(ADC_BAT_IO) / 1000.0 * 2.0;
+  return (batteryVoltages.load(std::memory_order_relaxed) & 0xFFFFU) / 1000.0;
 }
 
 bool power::isUSBSupply()
 {
-  return (getVCCVoltage() > ADC_POWER_SUPPLY);
+  return getBatteryStatus().usbSupply;
 }
 
 bool power::isBATSupply()
 {
-  return (getVCCVoltage() <= ADC_POWER_SUPPLY);
+  return !getBatteryStatus().usbSupply;
+}
+
+power::BatteryStatus power::getBatteryStatus()
+{
+  const uint32_t state = batteryStatus.load(std::memory_order_acquire);
+  return {static_cast<uint8_t>(state), (state & (1U << 8)) != 0, (state & (1U << 9)) != 0};
 }
 
 bool power::isCharging()
 {
-  return isUSBSupply() && digitalRead(CHARGING_IO) == LOW;
+  return getBatteryStatus().charging;
 }
 
 double power::getBATPercent()
 {
-  double vol = getBATVoltage();
-  // 如果进行了电压校准
-  // 旧固件可能在未充满时将电压强行校准到 4.2V，只接受合理的小偏移。
-  if (config::config.battery.isCorrected && std::isfinite(config::config.battery.bias) &&
-      std::fabs(config::config.battery.bias) <= 0.15f)
-  {
-    vol += config::config.battery.bias;
-  }
-
-  double percent;
-  if (vol > BATTERY_MAX)
-  {
-    percent = 1.0;
-  }
-  else if (vol < BATTERY_MIN)
-  {
-    percent = 0.0;
-  }
-  else
-  {
-    percent = (vol - BATTERY_MIN) / (BATTERY_MAX - BATTERY_MIN);
-  }
-  return percent * 100.0;
+  const BatteryStatus state = getBatteryStatus();
+  return state.hasBattery() ? state.percent : 0.0;
 }
 
 int8_t power::getCpuTemperatureCelsius()

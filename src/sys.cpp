@@ -89,15 +89,16 @@ static void system_handle(void *arg)
     // 调试汇总:每秒一行,双核CPU占用/内存用量与最大空闲块/全任务最小栈余量/电池
     if (logger::diagnostics_enabled())
     {
-    LOGGER_INFO("System CPU0:%.1f%% CPU1:%.1f%% IRAM:%u/%uKB(blk%uKB) PSRAM:%u/%uKB(blk%uKB) minStack:%s/%uB BAT:%.2fV(%.0f%%) VCC:%.2fV CHG:%d",
+    const power::BatteryStatus battery = power::getBatteryStatus();
+    LOGGER_INFO("System CPU0:%.1f%% CPU1:%.1f%% IRAM:%u/%uKB(blk%uKB) PSRAM:%u/%uKB(blk%uKB) minStack:%s/%uB BAT:%.2fV(%u%%) BAT_VALID:%d VCC:%.2fV USB:%d CHG:%d",
                 systemInfo.cpu0Usage, systemInfo.cpu1Usage,
                 (unsigned)(systemInfo.iramUsedSize / 1024), (unsigned)(systemInfo.iramTotalSize / 1024),
                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
                 (unsigned)(systemInfo.psramUsedSize / 1024), (unsigned)(systemInfo.psramTotalSize / 1024),
                 (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024),
                 minStackTask, (unsigned)minStack,
-                power::getBATVoltage(), power::getBATPercent(),
-                power::getVCCVoltage(), power::isCharging() ? 1 : 0);
+                power::getBATVoltage(), static_cast<unsigned>(battery.percent), battery.hasBattery() ? 1 : 0,
+                power::getVCCVoltage(), battery.usbSupply ? 1 : 0, battery.charging ? 1 : 0);
     audio::encoder::debug_log_snapshot();
     rf::debug_log_snapshot();
     }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "module/battery_monitor.h"
+
 #define SLEEP_WAIT_TIME (10 * 60 * 1000) // 自动睡眠时间 10分钟
 
 #define BUTTON_IO GPIO_NUM_9
@@ -20,6 +22,7 @@
 
 namespace power
 {
+  using BatteryStatus = battery::Status;
   void setup();
 
   // 深度睡眠
@@ -31,7 +34,9 @@ namespace power
   // 获取供电方式
   bool isUSBSupply();
   bool isBATSupply();
-  // 是否正在充电
+  // 单次原子读取稳定状态；RF 两条路径都必须从同一个快照取电量和充电标志。
+  BatteryStatus getBatteryStatus();
+  // 是否正在充电（已去抖，并排除 TP4057 的无电池脉冲）
   bool isCharging();
   // 获取电量
   double getBATPercent();

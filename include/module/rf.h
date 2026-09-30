@@ -59,7 +59,7 @@ struct __attribute__((packed)) ClientCodecInfoPacket
 struct __attribute__((packed)) ClientStatusPacket
 {
   PacketClientStatus status;
-  uint8_t battery;
+  uint8_t battery;             // 0..100=电量，255=电量不可用（含无电池）
   AudioGain gain; // 发射端当前实际增益(dB):自动增益/峰值减少模式下动态变化,供接收端跟踪
   int8_t temperature_celsius; // ESP32-S3 片上温度，INT8_MIN 表示读数不可用
   uint8_t charging;            // 1=外部供电且充电引脚有效，0=未充电
