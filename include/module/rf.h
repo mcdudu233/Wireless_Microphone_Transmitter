@@ -1,9 +1,10 @@
 #pragma once
 
 #include "config.h"
+#include "module/rf_link_watch.h"
 
 // 客户端状态发送频率
-#define RF_CLIENT_STATUS_PERIOD 1000 // ms
+#define RF_CLIENT_STATUS_PERIOD RF_LINK_HEARTBEAT_PERIOD_MS
 
 // 蓝牙
 #define BLE_NAME "MicTx"
@@ -21,11 +22,12 @@
 #define BLE_RECEIVE_DATA_MAX 512
 // WiFi
 #define WIFI_DRIVER_TASK_STACK 5120 // 实测默认3584B仅余约352B，增加内部RAM余量防止深调用溢出
-#define WIFI_RECONNECT_INITIAL_DELAY 500 // ms，断链后指数退避起始时间
+#define WIFI_RECONNECT_INITIAL_DELAY 250 // ms，断链后指数退避起始时间
 #define WIFI_RECONNECT_MAX_DELAY 5000    // ms，保持后台重连而不重启整机
 #define WIFI_SOCKET_RETRY_DELAY 1000     // ms，获取IP后创建本地socket失败的重试间隔
 #define RF_STACK_RECOVERY_DELAY 5000     // ms，协议栈初始化失败后局部重建间隔
-#define RF_RECEIVER_LOST_TIMEOUT_MS 20000 // ms，接收器失联后退回 BLE 配对
+#define RF_RECEIVER_LOST_TIMEOUT_MS (RF_LINK_TIMEOUT_MS + RF_LINK_RECONNECT_GRACE_MS)
+#define WIFI_STA_INACTIVE_SECONDS 3 // 驱动允许的最小值，应用层在 1s 内启动恢复
 #define WIFI_IP_PROTOCOL 0xE9
 #define WIFI_NO_PORT 0
 #define WIFI_IP_HEAD_LEN 20

@@ -5,6 +5,7 @@
 #include "module/power.h"
 #include "module/audio/encoder.h"
 #include "module/audio/buffer.h"
+#include <atomic>
 
 /*****************************
           WIFI协议
@@ -60,9 +61,44 @@ static uint32_t wifiReconnectAt = 0;
 static bool rfRecoveryPending = false;
 static RFMode rfRecoveryMode = RF_MODE_BLE;
 static uint32_t rfRecoveryAt = 0;
-// 仅由 RF 任务访问；WiFi 建链后以接收器的状态包确认刷新。
-static uint32_t wifiLastReceiverAckMs = 0;
-static bool wifiReceiverWatchActive = false;
+static rf::LinkWatch wifiReceiverWatch;
+static rf::LinkWatch bleReceiverWatch;
+static portMUX_TYPE receiverWatchMux = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<bool> wifiPeerRecoveryRequested{false}; // 电源任务也读取连接状态
+
+static void rf_receiver_watch_start(bool wifi)
+{
+  portENTER_CRITICAL(&receiverWatchMux);
+  rf::link_watch_start(wifi ? wifiReceiverWatch : bleReceiverWatch, millis());
+  portEXIT_CRITICAL(&receiverWatchMux);
+}
+
+static void rf_receiver_watch_stop(bool wifi)
+{
+  portENTER_CRITICAL(&receiverWatchMux);
+  rf::link_watch_stop(wifi ? wifiReceiverWatch : bleReceiverWatch);
+  portEXIT_CRITICAL(&receiverWatchMux);
+}
+
+static rf::LinkWatch rf_receiver_watch_snapshot(bool wifi)
+{
+  portENTER_CRITICAL(&receiverWatchMux);
+  const rf::LinkWatch watch = wifi ? wifiReceiverWatch : bleReceiverWatch;
+  portEXIT_CRITICAL(&receiverWatchMux);
+  return watch;
+}
+
+static void rf_note_receiver_packet(bool wifi)
+{
+  portENTER_CRITICAL(&receiverWatchMux);
+  rf::link_watch_receive(wifi ? wifiReceiverWatch : bleReceiverWatch, millis());
+  portEXIT_CRITICAL(&receiverWatchMux);
+  if (wifi && wifiPeerRecoveryRequested)
+  {
+    wifiPeerRecoveryRequested = false;
+    led::setRadioPhase(led::LinkPhase::CONNECTED);
+  }
+}
 
 #ifdef BUILD_DEBUG
 struct RfDebugSnapshot
@@ -364,7 +400,7 @@ static void wifi_service()
     if (opened)
     {
       codecInfoPending = true;
-      led::setRadioPhase(led::LinkPhase::CONNECTED);
+      led::setRadioPhase(wifiPeerRecoveryRequested ? led::LinkPhase::CONNECTING : led::LinkPhase::CONNECTED);
       LOGGER_INFO("WiFi link is ready for local IP %d.%d.%d.%d, gateway IP %d.%d.%d.%d.",
                   ((uint8_t *)&localIP)[0], ((uint8_t *)&localIP)[1],
                   ((uint8_t *)&localIP)[2], ((uint8_t *)&localIP)[3],
@@ -483,6 +519,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
 
 static void wifi_close()
 {
+  rf_receiver_watch_stop(true);
+  wifiPeerRecoveryRequested = false;
   bool hadResources;
   portENTER_CRITICAL(&wifiStateMux);
   hadResources = wifiIsOpen || wifiDriverInitialized || wifiNetIF != nullptr;
@@ -662,6 +700,9 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     return false;
   }
   wifiDriverStarted = true;
+  err = esp_wifi_set_inactive_time(WIFI_IF_STA, WIFI_STA_INACTIVE_SECONDS);
+  if (err != ESP_OK)
+    LOGGER_WARN("WiFi STA inactive-time setup failed: %s", esp_err_to_name(err));
 
   // 禁用STA省电模式: 默认的省电模式会让AP缓存数据按DTIM周期突发下发,
   // 接收端40ms的缓冲无法吸收这种抖动, 导致音频"一段一段"断续
@@ -672,6 +713,7 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
   }
 
   LOGGER_INFO("WiFi stack is started; connection will recover in background.");
+  rf_receiver_watch_start(true);
   return true;
 }
 /****************************/
@@ -774,6 +816,7 @@ static void ble_tx_cancel_recovery()
 // 蓝牙接收队列，避免在 NimBLE 回调和 RF 任务之间共享 STL 容器。
 struct BleReceive
 {
+  uint16_t handle;
   uint16_t size;
   uint8_t data[BLE_RECEIVE_DATA_MAX];
 };
@@ -802,6 +845,7 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
       if (chan_info.psm == BLE_L2CAP_PSM)
       {
         bleChannel = event->connect.chan;
+        rf_receiver_watch_start(false);
         ble_tx_reset_transport_state();
         if (!bleIsClosing && bleIsOpen)
           led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTED);
@@ -821,21 +865,18 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
   // 断开连接事件
   case BLE_L2CAP_EVENT_COC_DISCONNECTED:
   {
-    ble_l2cap_chan_info chan_info;
-    rc = ble_l2cap_get_chan_info(event->disconnect.chan, &chan_info);
-    if (rc != 0)
-    {
-      LOGGER_WARN("Failed to get L2CAP channel info: %d", rc);
-      break;
-    }
-    if (chan_info.psm == BLE_L2CAP_PSM)
+    // 通道可能已被释放，不再从旧指针读取信息；只清理当前通道。
+    if (bleChannel == event->disconnect.chan)
     {
       bleChannel = NULL;
+      rf_receiver_watch_stop(false);
       ble_tx_reset_transport_state();
       if (!bleIsClosing && bleIsOpen)
         led::setRadioState(RF_MODE_BLE, bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE
                                            ? led::LinkPhase::WAITING : led::LinkPhase::CONNECTING);
       LOGGER_INFO("BLE channel disconnected.");
+      if (!bleIsClosing && bleIsOpen && bleConnectionHandle != BLE_HS_CONN_HANDLE_NONE)
+        ble_gap_terminate(bleConnectionHandle, BLE_ERR_REM_USER_CONN_TERM);
     }
     break;
   }
@@ -879,7 +920,7 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
     {
       // 放进接收队列
       uint16_t size = event->receive.sdu_rx->om_len;
-      BleReceive receive = {.size = size};
+      BleReceive receive = {.handle = event->receive.conn_handle, .size = size};
       if (size > sizeof(receive.data))
       {
         LOGGER_WARN("BLE packet is too large: %u", size);
@@ -972,9 +1013,12 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
   // 断开连接事件
   case BLE_GAP_EVENT_DISCONNECT:
   {
+    if (bleConnectionHandle != event->disconnect.conn.conn_handle)
+      break;
     bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
     // 清理L2CAP通道
     bleChannel = NULL;
+    rf_receiver_watch_stop(false);
     ble_tx_reset_transport_state();
     if (!bleIsClosing && bleIsOpen)
     {
@@ -1051,6 +1095,7 @@ static void ble_on_reset(int reason)
   bleIsAdvertising = false;
   bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
   bleChannel = NULL;
+  rf_receiver_watch_stop(false);
   ble_tx_reset_transport_state();
   if (!bleIsClosing && bleIsOpen)
     led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
@@ -1182,6 +1227,7 @@ static bool ble_close()
     // 清理全局状态
     bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
     bleChannel = NULL;
+    rf_receiver_watch_stop(false);
     ble_tx_reset_transport_state();
     bleIsOpen = false;
   }
@@ -1340,8 +1386,7 @@ static void rf_return_to_pairing()
   config::status.rf.mode = RF_MODE_BLE;
   config::status.rf.ssid[0] = '\0';
   config::status.rf.password[0] = '\0';
-  wifiLastReceiverAckMs = 0;
-  wifiReceiverWatchActive = false;
+  rf_receiver_watch_stop(true);
   codecInfoPending = true;
   rfRecoveryPending = false;
   if (!ble_open())
@@ -1352,7 +1397,7 @@ static void rf_return_to_pairing()
 }
 
 // 解析数据包
-static bool rf_receive_packet(const uint8_t *data, size_t len)
+static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
 {
   if (data == nullptr || len < sizeof(PacketType))
   {
@@ -1368,10 +1413,8 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     {
       return false;
     }
-    if (wifiReceiverWatchActive && wifi_is_connected())
-    {
-      wifiLastReceiverAckMs = millis();
-    }
+    if (wifi ? wifi_is_connected() : (bleIsOpen && bleChannel != nullptr))
+      rf_note_receiver_packet(wifi);
     break;
   }
 
@@ -1386,6 +1429,7 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
     }
     LOGGER_INFO("RF get config control.");
     ServerControlRFPacket *src = &packet->packet.serverControlRF;
+    const RFMode receivedMode = config::status.rf.mode;
     if (src->mode != RF_MODE_BLE && !rf_mode_uses_wifi(src->mode))
     {
       LOGGER_WARN("RF rejected invalid mode %u.", static_cast<unsigned int>(src->mode));
@@ -1444,8 +1488,7 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
       }
       config::status.rf.mode = src->mode;
       rfRecoveryPending = false;
-      wifiReceiverWatchActive = rf_mode_uses_wifi(src->mode);
-      wifiLastReceiverAckMs = wifiReceiverWatchActive ? millis() : 0;
+      wifiPeerRecoveryRequested = false;
       codecInfoPending = true;
       // BLE与WiFi LR固定48000Hz/16bit/单声道，切换后立即收敛本地格式，
       // 否则在收到接收端下一条音频配置前,编码器仍会按旧格式(如WIFI时代的192kHz)推送
@@ -1471,6 +1514,9 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
         }
       }
     }
+    // 旧链路上的切换命令不能当作新链路的首次回执，保留建链宽限。
+    if (config::status.rf.mode == receivedMode)
+      rf_note_receiver_packet(wifi);
     break;
   }
 
@@ -1573,13 +1619,14 @@ static bool rf_receive_packet(const uint8_t *data, size_t len)
       }
       config::status.audio.start = src->start;
     }
+    rf_note_receiver_packet(wifi);
     break;
   }
 
   default:
   {
     LOGGER_WARN("RF unknow packet type=%d", packet->type);
-    break;
+    return false;
   }
   }
   return true;
@@ -1647,9 +1694,24 @@ static void rf_handle(void *arg)
       /* 处理 BLE 模块 */
       if (bleIsOpen && bleChannel != NULL)
       {
+        // 先消费已到达的回执，再判超时，避免在边界时误断开仍在线的接收器。
+        BleReceive receive;
+        while (xQueueReceive(bleReceiveQueue, &receive, 0) == pdPASS)
+        {
+          if (receive.handle == bleConnectionHandle)
+            rf_receive_packet(receive.data, receive.size, false);
+        }
+        if (config::status.rf.mode != RF_MODE_BLE || !bleIsOpen || bleChannel == nullptr)
+          break;
+        const rf::LinkWatch receiverWatch = rf_receiver_watch_snapshot(false);
         const uint32_t now = millis();
         BleTxStateSnapshot bleState = ble_tx_get_state();
-        if (!bleState.recovery_pending && bleState.busy &&
+        if (!bleState.recovery_pending && rf::link_watch_expired(receiverWatch, now))
+        {
+          ble_recover_stalled_audio("receiver heartbeat", now - receiverWatch.lastReceiveMs);
+          bleState = ble_tx_get_state();
+        }
+        else if (!bleState.recovery_pending && bleState.busy &&
             now - bleState.busy_since >= BLE_TX_STALL_TIMEOUT)
         {
           ble_recover_stalled_audio("credit wait", now - bleState.busy_since);
@@ -1665,8 +1727,8 @@ static void rf_handle(void *arg)
         /* 发送(通道暂挂期间跳过,等COC_TX_UNSTALLED通知后再投递,避免EBUSY风暴) */
         if (!bleState.busy && !bleState.recovery_pending)
         {
-          if (audio::encoder::isOn() &&
-              (codecInfoPending || now - bleCodecTime >= RF_CLIENT_STATUS_PERIOD))
+          if (audio::encoder::isOn() && now - bleStatusTime < RF_CLIENT_STATUS_PERIOD &&
+              (codecInfoPending || now - bleCodecTime >= RF_CODEC_INFO_PERIOD_MS))
           {
             uint32_t revision = 0;
             AudioCodecInfo info = {};
@@ -1745,13 +1807,6 @@ static void rf_handle(void *arg)
           }
         }
 
-        /* 接收 */
-        BleReceive receive;
-        while (xQueueReceive(bleReceiveQueue, &receive, 0) == pdPASS)
-        {
-          // 解析数据包
-          rf_receive_packet(receive.data, receive.size);
-        }
       }
       else
       {
@@ -1769,7 +1824,7 @@ static void rf_handle(void *arg)
         const uint32_t wifiNow = millis();
         bool codecInfoSent = false;
         if (audio::encoder::isOn() &&
-            (codecInfoPending || wifiNow - wifiCodecTime >= RF_CLIENT_STATUS_PERIOD))
+            (codecInfoPending || wifiNow - wifiCodecTime >= RF_CODEC_INFO_PERIOD_MS))
         {
           AudioCodecInfo info = {};
           uint32_t revision = 0;
@@ -1854,16 +1909,21 @@ static void rf_handle(void *arg)
           if (buf != NULL)
           {
             Packet *packet = (Packet *)netbuf_alloc(buf, PACKET_CLIENT_STATUS_SIZE);
-            packet->type = PACKET_TYPE_CLIENT_STATUS;
-            packet->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
-            packet->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
-            packet->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
-            packet->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
-            // 编码器未启动(仅配对未推流)时上报命令增益,即接收端配置的初始增益
-            packet->packet.clientStatus.gain = audio::encoder::isOn()
-                                                   ? audio::encoder::getGain()
-                                                   : config::status.audio.gain;
-            wifi_send(buf);
+            if (packet != nullptr)
+            {
+              packet->type = PACKET_TYPE_CLIENT_STATUS;
+              packet->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
+              packet->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
+              packet->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
+              packet->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
+              // 编码器未启动(仅配对未推流)时上报命令增益,即接收端配置的初始增益
+              packet->packet.clientStatus.gain = audio::encoder::isOn()
+                                                     ? audio::encoder::getGain()
+                                                     : config::status.audio.gain;
+              wifi_send(buf);
+            }
+            else
+              netbuf_delete(buf);
           }
           wifiStatusTime = wifiNow;
         }
@@ -1883,13 +1943,37 @@ static void rf_handle(void *arg)
             data += WIFI_IP_HEAD_LEN;
             len -= WIFI_IP_HEAD_LEN;
             // 解析数据包
-            rf_receive_packet(data, len);
+            rf_receive_packet(data, len, true);
           } while (netbuf_next(wifiReceiveBuffer) >= 0);
           netbuf_delete(wifiReceiveBuffer);
         }
       }
-      if (wifiReceiverWatchActive &&
-          millis() - wifiLastReceiverAckMs >= RF_RECEIVER_LOST_TIMEOUT_MS)
+      const rf::LinkWatch receiverWatch = rf_receiver_watch_snapshot(true);
+      const uint32_t watchNow = millis();
+      const rf::WifiRecoveryAction recovery = rf::wifi_recovery_action(
+          receiverWatch, watchNow, wifi_is_connected(), wifiPeerRecoveryRequested);
+      if (recovery == rf::WifiRecoveryAction::RECONNECT ||
+          recovery == rf::WifiRecoveryAction::WAIT_FOR_RETRY)
+      {
+        // WiFi 驱动仍可能认为已连接；应用回执失联先主动重建关联。
+        wifiPeerRecoveryRequested = true;
+        led::setRadioPhase(led::LinkPhase::CONNECTING);
+        LOGGER_WARN("Receiver heartbeat lost for %lums; reconnecting WiFi, stack_min=%uB.",
+                    static_cast<unsigned long>(watchNow - receiverWatch.lastReceiveMs),
+                    static_cast<unsigned int>(uxTaskGetStackHighWaterMark(nullptr)));
+        // 驱动已断开时保留正在进行的重试；新关联等待首个回执，不能立刻再踢掉。
+        if (recovery == rf::WifiRecoveryAction::RECONNECT)
+        {
+          const esp_err_t err = esp_wifi_disconnect();
+          if (err != ESP_OK)
+          {
+            wifi_schedule_reconnect();
+            LOGGER_WARN("WiFi heartbeat recovery disconnect failed: %s", esp_err_to_name(err));
+          }
+        }
+      }
+      // 重试不重置最后一次有效回执，避免无效关联无限延长配对回退时间。
+      if (recovery == rf::WifiRecoveryAction::PAIR)
       {
         rf_return_to_pairing();
       }
@@ -1945,7 +2029,7 @@ static void rf_handle(void *arg)
 // 是否与接收器保持连接:BLE通道已建立或WiFi socket可用
 bool rf::isConnected()
 {
-  return (bleIsOpen && bleChannel != NULL) || wifi_is_connected();
+  return (bleIsOpen && bleChannel != NULL) || (wifi_is_connected() && !wifiPeerRecoveryRequested);
 }
 
 void rf::setup()
