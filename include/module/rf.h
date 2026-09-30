@@ -18,7 +18,7 @@
 // COC MTU决定信用窗口(初始信用=ceil(MTU/MPS),MPS=504):吞吐上限约为
 // MTU/(信用往返时延2~3个连接事件),需远大于96KB/s音频码率,故取4096(信用=9)
 #define BLE_L2CAP_MTU 4096
-// 接收侧实际缓冲容量:对端单包最大为音频分片392B或控制包<64B,与COC MTU(仅作信用窗口)解耦
+// 接收侧实际缓冲容量：紧凑音频 SDU 最大 496B，与 CoC MTU 的信用窗口解耦。
 #define BLE_RECEIVE_DATA_MAX 512
 // WiFi
 #define WIFI_DRIVER_TASK_STACK 5120 // 实测默认3584B仅余约352B，增加内部RAM余量防止深调用溢出
@@ -138,6 +138,8 @@ enum PacketType : uint8_t
   PACKET_TYPE_SERVER_CONTROL_RF = 5,
   PACKET_TYPE_SERVER_CONTROL_AUDIO = 6,
   PACKET_TYPE_CLIENT_CODEC_INFO = 7,
+  PACKET_TYPE_WIFI_COMPACT_AUDIO = 8,
+  PACKET_TYPE_BLE_COMPACT_AUDIO = 9,
 };
 struct __attribute__((packed)) Packet
 {

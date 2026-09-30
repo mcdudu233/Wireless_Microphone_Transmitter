@@ -3,6 +3,7 @@
 #include "module/audio/power.h"
 #include "module/audio/encoder.h"
 #include "module/audio/buffer.h"
+#include "module/audio/meter.h"
 
 #include <atomic>
 #include "cctype"
@@ -794,7 +795,8 @@ static void audioHandle(void *arg)
         bytes_sent += transport_size;
 #endif
         data = audio::buffer::getWritePointer(transport_size, static_cast<uint16_t>(size), i2s_codec,
-                                              peak_l, peak_r);
+                                              audio::meter::peak_to_level(peak_l, i2s_bit),
+                                              audio::meter::peak_to_level(peak_r, i2s_bit));
         if (data != nullptr)
         {
           memcpy(data, transport_data, transport_size);

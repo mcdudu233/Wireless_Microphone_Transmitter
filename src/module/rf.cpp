@@ -744,6 +744,7 @@ static bool bleIsClosing = false;
 static bool bleIsAdvertising = false;
 static uint16_t bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
 static ble_l2cap_chan *bleChannel = NULL;
+static std::atomic<uint16_t> blePeerMtu{0};
 // CoC发送状态由RF任务和NimBLE主机任务共同访问，必须同步，避免丢失UNSTALLED唤醒。
 static portMUX_TYPE bleTxStateMux = portMUX_INITIALIZER_UNLOCKED;
 static bool bleChannelBusy = false; // 通道上暂挂着未发完的SDU,等COC_TX_UNSTALLED
@@ -854,6 +855,7 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
       if (chan_info.psm == BLE_L2CAP_PSM)
       {
         bleChannel = event->connect.chan;
+        blePeerMtu = chan_info.peer_coc_mtu;
         rf_receiver_watch_start(false);
         ble_tx_reset_transport_state();
         if (!bleIsClosing && bleIsOpen)
@@ -928,20 +930,21 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
     if (event->receive.sdu_rx != NULL)
     {
       // 放进接收队列
-      uint16_t size = event->receive.sdu_rx->om_len;
+      const uint16_t size = OS_MBUF_PKTLEN(event->receive.sdu_rx);
       BleReceive receive = {.handle = event->receive.conn_handle, .size = size};
       if (size > sizeof(receive.data))
       {
         LOGGER_WARN("BLE packet is too large: %u", size);
-        os_mbuf_free(event->receive.sdu_rx);
-        break;
       }
-      memcpy(receive.data, event->receive.sdu_rx->om_data, size);
-      if (xQueueSend(bleReceiveQueue, &receive, 0) != pdPASS)
+      else if (os_mbuf_copydata(event->receive.sdu_rx, 0, size, receive.data) != 0)
+      {
+        LOGGER_WARN("BLE packet chain is incomplete: %u", size);
+      }
+      else if (xQueueSend(bleReceiveQueue, &receive, 0) != pdPASS)
       {
         LOGGER_WARN("BLE receive queue is full.");
       }
-      os_mbuf_free(event->receive.sdu_rx);
+      os_mbuf_free_chain(event->receive.sdu_rx);
     }
 
     // 响应数据 准备接收下一个数据包
@@ -1286,7 +1289,7 @@ bool ble_send(const uint8_t *data, uint16_t len)
     return false;
   }
 
-  if (len > BLE_L2CAP_MTU)
+  if (len > BLE_L2CAP_MTU || len > blePeerMtu.load())
   {
     LOGGER_WARN("BLE data too large for L2CAP MTU.");
     return false;
@@ -1654,10 +1657,9 @@ static void rf_handle(void *arg)
 {
   // 缓存
   netbuf *wifiReceiveBuffer = NULL;
-  netbuf **wifiSendBuffer = NULL;
+  netbuf *wifiSendBuffer[rf::audio_packet::MAX_WIFI_PARTS] = {};
   // BLE发送包缓冲(仅需容纳单个分片,热路径零动态分配)
-  static uint8_t blePacketStorage[PACKET_BLE_AUDIO_HEAD_SIZE + PACKET_BLE_AUDIO_DATA_MAX_SIZE];
-  Packet *blePacket = (Packet *)blePacketStorage;
+  static CompactAudioPacket bleAudioPacket;
   // 状态包使用固定小缓冲，避免RF热路径malloc；用真实毫秒计时而非任务轮数。
   static uint8_t bleStatusStorage[PACKET_CLIENT_STATUS_SIZE];
   Packet *bleStatusPacket = reinterpret_cast<Packet *>(bleStatusStorage);
@@ -1801,20 +1803,26 @@ static void rf_handle(void *arg)
           else if (config::status.audio.start)
           {
             // 每个调度周期发送一个分片,成功后确认推进;失败下轮重发同一分片
-            if (audio::buffer::getBLEPacket(*blePacket))
+            if (audio::buffer::getBLEPacket(bleAudioPacket))
             {
-              const bool sent = ble_send((uint8_t *)blePacket, PACKET_BLE_AUDIO_HEAD_SIZE + blePacket->packet.audioDataBLE.size);
+              const uint8_t part = bleAudioPacket.part_codec & rf::audio_packet::PART_MASK;
+              const uint16_t payloadSize = rf::audio_packet::part_size(
+                  bleAudioPacket.frame_size, part, rf::audio_packet::BLE_PAYLOAD_CAPACITY);
+              const uint16_t packetSize = rf::audio_packet::packet_size(
+                  bleAudioPacket.frame_size, part, rf::audio_packet::BLE_PAYLOAD_CAPACITY);
+              const bool sent = ble_send(reinterpret_cast<const uint8_t *>(&bleAudioPacket), packetSize);
 #ifdef BUILD_DEBUG
               if (sent)
               {
                 bleSendOk++;
-                bleSentPayload += blePacket->packet.audioDataBLE.size;
+                bleSentPayload += payloadSize;
               }
               else
               {
                 bleSendFail++;
               }
 #endif
+              (void)payloadSize;
               if (sent)
               {
                 bleRetrySince = 0;
@@ -1876,22 +1884,25 @@ static void rf_handle(void *arg)
         /* 发送 */
         if (!codecInfoSent && config::status.audio.start)
         {
-          uint8_t size = audio::buffer::getWiFiPacketFront(&wifiSendBuffer);
+          uint8_t size = audio::buffer::getWiFiPacketFront(wifiSendBuffer);
 #ifdef BUILD_DEBUG
           const uint32_t batchStartUs = micros();
 #endif
           for (int part = 0; part < size; part++)
           {
+#ifdef BUILD_DEBUG
             void *packetData = nullptr;
             uint16_t packetLength = 0;
             if (wifiSendBuffer[part] != nullptr)
             {
               netbuf_data(wifiSendBuffer[part], &packetData, &packetLength);
             }
-            const uint16_t payloadSize = packetData != nullptr && packetLength >= PACKET_WIFI_AUDIO_HEAD_SIZE
-                                             ? reinterpret_cast<Packet *>(packetData)->packet.audioDataWiFi.size
-                                             : 0;
+            rf::audio_packet::Fragment fragment;
+            const uint16_t payloadSize = rf::audio_packet::decode(
+                static_cast<const uint8_t *>(packetData), packetLength, true, fragment) ? fragment.size : 0;
+#endif
             const bool sent = wifi_send(wifiSendBuffer[part]);
+            wifiSendBuffer[part] = nullptr;
 #ifdef BUILD_DEBUG
             if (sent)
             {
@@ -1903,7 +1914,6 @@ static void rf_handle(void *arg)
               wifiSendFail++;
             }
 #else
-            (void)payloadSize;
             (void)sent;
 #endif
           }
@@ -1917,11 +1927,6 @@ static void rf_handle(void *arg)
             }
           }
 #endif
-          if (wifiSendBuffer != NULL)
-          {
-            free(wifiSendBuffer);
-            wifiSendBuffer = NULL;
-          }
         }
         if (wifiNow - wifiStatusTime >= RF_CLIENT_STATUS_PERIOD)
         {
@@ -1953,20 +1958,15 @@ static void rf_handle(void *arg)
         /* 接收 */
         if (wifi_receive(&wifiReceiveBuffer))
         {
-          uint8_t *data;
-          uint16_t len;
-          do
+          static uint8_t datagram[rf::audio_packet::WIFI_MTU];
+          const uint16_t datagramSize = netbuf_len(wifiReceiveBuffer);
+          const uint8_t *payload = nullptr;
+          size_t payloadSize = 0;
+          if (datagramSize <= sizeof(datagram) && netbuf_copy(wifiReceiveBuffer, datagram, datagramSize) == datagramSize &&
+              rf::audio_packet::ipv4_payload(datagram, datagramSize, payload, payloadSize))
           {
-            netbuf_data(wifiReceiveBuffer, (void **)&data, &len);
-            if (data == nullptr || len < WIFI_IP_HEAD_LEN)
-            {
-              break;
-            }
-            data += WIFI_IP_HEAD_LEN;
-            len -= WIFI_IP_HEAD_LEN;
-            // 解析数据包
-            rf_receive_packet(data, len, true);
-          } while (netbuf_next(wifiReceiveBuffer) >= 0);
+            rf_receive_packet(payload, payloadSize, true);
+          }
           netbuf_delete(wifiReceiveBuffer);
         }
       }

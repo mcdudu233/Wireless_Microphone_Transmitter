@@ -12,7 +12,7 @@ static AudioTxBufferDebugStats wifi_debug_stats = {};
 #endif
 
 uint8_t *audio::buffer::getWritePointer(uint32_t packet_size, uint16_t pcm_size, AudioCodec codec,
-                                        uint32_t peak_l, uint32_t peak_r)
+                                        uint8_t level_l, uint8_t level_r)
 {
   if (packet_size == 0 || packet_size > AUDIO_TRANSPORT_MAX_DATA_SIZE)
   {
@@ -25,8 +25,8 @@ uint8_t *audio::buffer::getWritePointer(uint32_t packet_size, uint16_t pcm_size,
   buffer->size = packet_size;
   buffer->pcm_size = pcm_size;
   buffer->codec = codec;
-  buffer->peak_l = peak_l;
-  buffer->peak_r = peak_r;
+  buffer->level_l = level_l;
+  buffer->level_r = level_r;
   return buffer->data;
 }
 
@@ -60,7 +60,7 @@ AudioData *audio::buffer::getAudioDataFromNumber(uint32_t number)
   {
     return nullptr;
   }
-  return getAudioData(age);
+  return getAudioData(static_cast<uint8_t>(age));
 }
 
 uint8_t audio::buffer::getPointer()
@@ -75,9 +75,30 @@ uint32_t audio::buffer::getNumber()
 
 static uint32_t wifiLastNumber = 0;
 static bool wifiStarted = false;
-uint8_t audio::buffer::getWiFiPacketFront(netbuf ***buffers)
+// 音量表仅在首分片携带；后续分片的全部数据区用于音频。
+static void fillPacket(CompactAudioPacket &packet, const AudioData &audio, uint8_t part, bool wifi)
 {
-  if (!data_present)
+  const uint16_t capacity = wifi ? rf::audio_packet::WIFI_PAYLOAD_CAPACITY
+                                 : rf::audio_packet::BLE_PAYLOAD_CAPACITY;
+  const uint16_t frame_size = static_cast<uint16_t>(audio.size);
+  const uint16_t size = rf::audio_packet::part_size(frame_size, part, capacity);
+  packet.type = wifi ? PACKET_TYPE_WIFI_COMPACT_AUDIO : PACKET_TYPE_BLE_COMPACT_AUDIO;
+  packet.number = audio.num;
+  packet.frame_size = frame_size;
+  packet.pcm_size = audio.pcm_size;
+  packet.part_codec = rf::audio_packet::flags(part, audio.codec);
+  if (part == 0)
+  {
+    packet.data[0] = audio.level_l;
+    packet.data[1] = audio.level_r;
+  }
+  memcpy(packet.data + rf::audio_packet::level_size(part),
+         audio.data + rf::audio_packet::part_offset(part, capacity), size);
+}
+
+uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
+{
+  if (!data_present || buffers == nullptr)
   {
     return 0;
   }
@@ -112,36 +133,15 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf ***buffers)
 
   if (!wifiStarted || (int32_t)(audio->num - wifiLastNumber) > 0) // 回绕安全的序号比较
   {
-    uint8_t part_max = (audio->size + PACKET_WIFI_AUDIO_DATA_MAX_SIZE - 1) /
-                       PACKET_WIFI_AUDIO_DATA_MAX_SIZE;
+    const uint8_t part_max = rf::audio_packet::part_count(
+        static_cast<uint16_t>(audio->size), rf::audio_packet::WIFI_PAYLOAD_CAPACITY);
     if (part_max == 0)
     {
-      return 0;
-    }
-    *buffers = (netbuf **)malloc(sizeof(netbuf *) * part_max);
-    if (*buffers == NULL)
-    {
-#ifdef BUILD_DEBUG
-      wifi_debug_stats.allocation_errors++;
-#endif
-      LOGGER_WARN("Socket (netbuf **) malloc failed!");
       return 0;
     }
     // 创建每个包
     for (uint8_t part = 0; part < part_max; part++)
     {
-      // 计算包大小
-      uint16_t part_size;
-      if (part != part_max - 1)
-      {
-        part_size = PACKET_WIFI_AUDIO_DATA_MAX_SIZE;
-      }
-      else
-      {
-        // 最后一个包不一定是满的
-        part_size = audio->size - PACKET_WIFI_AUDIO_DATA_MAX_SIZE * (part_max - 1);
-      }
-
       // 初始化结构体
       netbuf *buffer = NULL;
       buffer = netbuf_new();
@@ -153,44 +153,36 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf ***buffers)
         // 释放之前已分配的资源
         for (uint8_t i = 0; i < part; i++)
         {
-          netbuf_delete((*buffers)[i]);
+          netbuf_delete(buffers[i]);
+          buffers[i] = nullptr;
         }
-        free(*buffers);
-        *buffers = NULL;
         LOGGER_WARN("Socket netbuf_new() malloc failed!");
         return 0;
       }
-      (*buffers)[part] = buffer;
+      buffers[part] = buffer;
 
       // 复制数据
-      Packet *packet = (Packet *)netbuf_alloc(buffer, PACKET_WIFI_AUDIO_HEAD_SIZE + part_size);
+      const uint16_t packet_size = rf::audio_packet::packet_size(
+          static_cast<uint16_t>(audio->size), part, rf::audio_packet::WIFI_PAYLOAD_CAPACITY);
+      CompactAudioPacket *packet = static_cast<CompactAudioPacket *>(netbuf_alloc(buffer, packet_size));
       if (packet == NULL)
       {
 #ifdef BUILD_DEBUG
         wifi_debug_stats.allocation_errors++;
 #endif
         // 释放当前buffer
-        netbuf_delete((*buffers)[part]);
+        netbuf_delete(buffers[part]);
+        buffers[part] = nullptr;
         // 释放之前已分配的buffers
         for (uint8_t i = 0; i < part; i++)
         {
-          netbuf_delete((*buffers)[i]);
+          netbuf_delete(buffers[i]);
+          buffers[i] = nullptr;
         }
-        free(*buffers);
-        *buffers = NULL;
         LOGGER_WARN("Socket netbuf_alloc() malloc failed!");
         return 0;
       }
-      packet->type = PACKET_TYPE_WIFI_AUDIO;
-      packet->packet.audioDataWiFi.size = part_size;
-      packet->packet.audioDataWiFi.frame_size = static_cast<uint16_t>(audio->size);
-      packet->packet.audioDataWiFi.pcm_size = audio->pcm_size;
-      packet->packet.audioDataWiFi.number = audio->num;
-      packet->packet.audioDataWiFi.part = part;
-      packet->packet.audioDataWiFi.codec = audio->codec;
-      packet->packet.audioDataWiFi.peak_l = audio->peak_l;
-      packet->packet.audioDataWiFi.peak_r = audio->peak_r;
-      memcpy(packet->packet.audioDataWiFi.data, audio->data + PACKET_WIFI_AUDIO_DATA_MAX_SIZE * part, part_size);
+      fillPacket(*packet, *audio, part, true);
     }
 #ifdef BUILD_DEBUG
     wifi_debug_stats.frames++;
@@ -218,11 +210,10 @@ void audio::buffer::getWiFiDebugStats(AudioTxBufferDebugStats &stats)
 static uint32_t bleLastNumber = 0;  // 最近已确认完成的帧号
 static bool bleStarted = false;     // 是否已开始过发送(区分首帧选择逻辑)
 static uint32_t bleSendNumber = 0;  // 正在发送的帧号
-static uint32_t bleSendSize = 0;    // 正在发送的帧载荷字节数
 static uint8_t bleSendPart = 0;     // 下一个待发送的分片序号
 static uint8_t bleSendPartMax = 0;  // 正在发送帧的总分片数
 
-bool audio::buffer::getBLEPacket(Packet &packet)
+bool audio::buffer::getBLEPacket(CompactAudioPacket &packet)
 {
   if (!data_present)
   {
@@ -250,8 +241,8 @@ bool audio::buffer::getBLEPacket(Packet &packet)
       return false;
     }
     bleSendNumber = audio->num;
-    bleSendSize = audio->size;
-    bleSendPartMax = (audio->size + PACKET_BLE_AUDIO_DATA_MAX_SIZE - 1) / PACKET_BLE_AUDIO_DATA_MAX_SIZE;
+    bleSendPartMax = rf::audio_packet::part_count(
+        static_cast<uint16_t>(audio->size), rf::audio_packet::BLE_PAYLOAD_CAPACITY);
     if (bleSendPartMax == 0)
     {
       bleSendPartMax = 1;
@@ -270,26 +261,7 @@ bool audio::buffer::getBLEPacket(Packet &packet)
   }
 
   // 填充分片(热路径零动态分配,缓冲由调用方提供)
-  uint16_t part_size;
-  if (bleSendPart != bleSendPartMax - 1)
-  {
-    part_size = PACKET_BLE_AUDIO_DATA_MAX_SIZE;
-  }
-  else
-  {
-    // 最后一个分片不一定是满的
-    part_size = bleSendSize - PACKET_BLE_AUDIO_DATA_MAX_SIZE * (bleSendPartMax - 1);
-  }
-  packet.type = PACKET_TYPE_BLE_AUDIO;
-  packet.packet.audioDataBLE.size = part_size;
-  packet.packet.audioDataBLE.frame_size = static_cast<uint16_t>(audio->size);
-  packet.packet.audioDataBLE.pcm_size = audio->pcm_size;
-  packet.packet.audioDataBLE.number = bleSendNumber;
-  packet.packet.audioDataBLE.part = bleSendPart;
-  packet.packet.audioDataBLE.codec = audio->codec;
-  packet.packet.audioDataBLE.peak_l = audio->peak_l;
-  packet.packet.audioDataBLE.peak_r = audio->peak_r;
-  memcpy(packet.packet.audioDataBLE.data, audio->data + PACKET_BLE_AUDIO_DATA_MAX_SIZE * bleSendPart, part_size);
+  fillPacket(packet, *audio, bleSendPart, false);
   return true;
 }
 
@@ -319,7 +291,6 @@ void audio::buffer::restart()
   bleLastNumber = 0;
   bleStarted = false;
   bleSendNumber = 0;
-  bleSendSize = 0;
   bleSendPart = 0;
   bleSendPartMax = 0;
 #ifdef BUILD_DEBUG
