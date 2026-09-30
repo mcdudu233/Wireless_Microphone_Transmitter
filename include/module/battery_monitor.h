@@ -4,7 +4,8 @@
 
 namespace power::battery
 {
-  // 沿用状态包的电量字节；255 表示未确认电量或没有电池，不改变协议布局。
+  // 沿用电量字节：254 表示 USB 供电但未确认电池，255 表示电量未知。
+  constexpr uint8_t USB_ONLY = 254;
   constexpr uint8_t UNAVAILABLE = UINT8_MAX;
 
   struct Status
@@ -13,6 +14,7 @@ namespace power::battery
     bool usbSupply = false;
     bool charging = false;
     bool hasBattery() const { return percent <= 100; }
+    uint8_t wirePercent() const { return hasBattery() ? percent : usbSupply ? USB_ONLY : UNAVAILABLE; }
   };
 
   // 仅由电源任务更新。GPIO ISR 的累计边沿数可捕捉窄脉冲，避免 ADC 采样混叠。
@@ -46,7 +48,7 @@ namespace power::battery
       if (usb != status.usbSupply && now - usbCandidateAt >= 200)
       {
         status.usbSupply = usb;
-        invalidateBattery();
+        // 供电来源变化不代表电池被拔除；保留已有电量，仍由脉冲/无效电压检测拔除。
         stableVoltage = false;
         pulseDetected = false;
         windowEdges = 0;

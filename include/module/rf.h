@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "module/rf_link_watch.h"
+#include "module/rf_shutdown.h"
 
 // 客户端状态发送频率
 #define RF_CLIENT_STATUS_PERIOD RF_LINK_HEARTBEAT_PERIOD_MS
@@ -59,7 +60,7 @@ struct __attribute__((packed)) ClientCodecInfoPacket
 struct __attribute__((packed)) ClientStatusPacket
 {
   PacketClientStatus status;
-  uint8_t battery;             // 0..100=电量，255=电量不可用（含无电池）
+  uint8_t battery;             // 0..100=电量，254=USB 供电无确认电池，255=未知
   AudioGain gain; // 发射端当前实际增益(dB):自动增益/峰值减少模式下动态变化,供接收端跟踪
   int8_t temperature_celsius; // ESP32-S3 片上温度，INT8_MIN 表示读数不可用
   uint8_t charging;            // 1=外部供电且充电引脚有效，0=未充电
@@ -142,6 +143,8 @@ enum PacketType : uint8_t
   PACKET_TYPE_BLE_COMPACT_AUDIO = 9,
   PACKET_TYPE_SERVER_DEVELOPER = 10,
   PACKET_TYPE_CLIENT_DEVELOPER_ACK = 11,
+  PACKET_TYPE_CLIENT_SHUTDOWN = 12,
+  PACKET_TYPE_SERVER_SHUTDOWN_ACK = 13,
 };
 struct __attribute__((packed)) Packet
 {
@@ -167,4 +170,6 @@ namespace rf
 #endif
   // 是否与接收器保持连接(BLE通道已建立或WiFi socket可用)
   bool isConnected();
+  // 电源任务只发布请求；通知重发和确认收取由 RF 任务拥有。
+  void requestShutdown();
 }

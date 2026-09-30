@@ -44,13 +44,15 @@ constexpr bool reconnect_and_pairing_deadlines()
   link_watch_start(watch, 0);
   link_watch_receive(watch, 200);
   const uint32_t fallback = RF_LINK_TIMEOUT_MS + RF_LINK_RECONNECT_GRACE_MS;
-  if (!link_watch_expired(watch, 1200) || link_watch_expired(watch, 4199, fallback) ||
-      !link_watch_expired(watch, 4200, fallback))
+  const uint32_t deadline = 200 + fallback;
+  if (!link_watch_expired(watch, 1200) || link_watch_expired(watch, deadline - 1, fallback) ||
+      !link_watch_expired(watch, deadline, fallback))
     return false;
   // 在回退前收到有效回执应结束恢复；仅本地发送/重试不会调用 receive。
-  link_watch_receive(watch, 4199);
-  return !link_watch_expired(watch, 4200, fallback) &&
-         !link_watch_expired(watch, 5198) && link_watch_expired(watch, 5199);
+  link_watch_receive(watch, deadline - 1);
+  return !link_watch_expired(watch, deadline, fallback) &&
+         !link_watch_expired(watch, deadline + RF_LINK_TIMEOUT_MS - 2) &&
+         link_watch_expired(watch, deadline + RF_LINK_TIMEOUT_MS - 1);
 }
 
 constexpr bool stop_and_late_packet()
@@ -104,7 +106,7 @@ constexpr bool driver_disconnect_before_heartbeat_timeout()
   if (rf::wifi_recovery_action(watch, 2100, true, true) != Action::NONE ||
       rf::wifi_recovery_action(watch, 2100, true, false) != Action::RECONNECT)
     return false;
-  if (rf::wifi_recovery_action(watch, 4100, true, true) != Action::PAIR)
+  if (rf::wifi_recovery_action(watch, 100 + RF_LINK_TIMEOUT_MS + RF_LINK_RECONNECT_GRACE_MS, true, true) != Action::PAIR)
     return false;
   link_watch_receive(watch, 2200);
   return rf::wifi_recovery_action(watch, 2201, true, false) == Action::NONE;
@@ -119,6 +121,27 @@ static_assert(independent_peers_and_transports(), "Traffic masks another peer or
 static_assert(millis_rollover(), "Detection fails after millis wraps");
 static_assert(RF_LINK_TIMEOUT_MS == 5 * RF_LINK_HEARTBEAT_PERIOD_MS, "Heartbeat loss tolerance changed");
 static_assert(RF_LINK_POLL_PERIOD_MS <= 50, "UI disconnect polling is slow");
+static_assert(RF_LINK_RECONNECT_GRACE_MS == 6000 && rf_link_settings_default().reconnectMs == 6000,
+              "Default reconnect grace must be six seconds");
+
+constexpr bool intentional_shutdown(uint32_t start)
+{
+  rf::ShutdownWatch shutdown, other;
+  shutdown.receive(start);
+  shutdown.receive(start + 300); // 丢失确认后的重发不能延长关闭等待。
+  if (shutdown.sinceMs != start || shutdown.releaseDue(start + 399) ||
+      !shutdown.releaseDue(start + 400) || !shutdown.blocksReconnect(start + 1999) ||
+      shutdown.blocksReconnect(start + 2000) || other.requested)
+    return false;
+  shutdown.released = true;
+  if (shutdown.releaseDue(start + 401)) return false;
+  shutdown = {}; // 新建连接允许恢复正常收发。
+  return !shutdown.blocksReconnect(start + 2100) && !shutdown.requested;
+}
+static_assert(intentional_shutdown(0) && intentional_shutdown(UINT32_MAX - 299),
+              "Shutdown retries, release, restart, peer isolation or rollover failed");
+static_assert(PACKET_TYPE_CLIENT_SHUTDOWN == 12 && PACKET_TYPE_SERVER_SHUTDOWN_ACK == 13,
+              "Shutdown notice and dedicated confirmation differ between peers");
 static_assert(RF_CODEC_INFO_PERIOD_MS >= 1000, "Heartbeat change floods codec reconfiguration");
 static_assert(rf_mode_uses_wifi(RF_MODE_WIFI) && rf_mode_uses_wifi(RF_MODE_WIFI_LR) &&
               rf_mode_uses_wifi(RF_MODE_AUTO) && !rf_mode_uses_wifi(RF_MODE_BLE),

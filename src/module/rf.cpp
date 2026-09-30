@@ -67,6 +67,8 @@ static portMUX_TYPE receiverWatchMux = portMUX_INITIALIZER_UNLOCKED;
 static std::atomic<bool> wifiPeerRecoveryRequested{false}; // 电源任务也读取连接状态
 static std::atomic<uint16_t> wifiReconnectBaseMs{RF_LINK_RETRY_PERIOD_MS};
 static bool wifiInactiveUpdatePending = false; // RF 任务拥有；收包只标记，驱动调用留在服务阶段
+static std::atomic<bool> shutdownRequested{false};
+static std::atomic<bool> shutdownAcknowledged{false};
 
 static void wifi_apply_inactive_time()
 {
@@ -1417,8 +1419,19 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
     return false;
   }
   Packet *packet = (Packet *)data;
+  // 关机期间只收确认，避免迟到的配置命令切换无线协议或重启编码器。
+  if (shutdownRequested.load() && packet->type != PACKET_TYPE_SERVER_SHUTDOWN_ACK &&
+      packet->type != PACKET_TYPE_SERVER_ACK)
+    return false;
   switch (packet->type)
   {
+  case PACKET_TYPE_SERVER_SHUTDOWN_ACK:
+  {
+    if (len != sizeof(PacketType) || !shutdownRequested.load())
+      return false;
+    shutdownAcknowledged.store(true);
+    break;
+  }
   // 服务器响应ACK
   case PACKET_TYPE_SERVER_ACK:
   {
@@ -1690,6 +1703,7 @@ static void rf_handle(void *arg)
   uint32_t bleRetrySince = 0;
   uint32_t wifiStatusTime = millis();
   uint32_t wifiCodecTime = 0;
+  uint32_t shutdownAttemptMs = millis() - rf::SHUTDOWN_RETRY_MS;
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   uint32_t wifiReportTime = millis();
   uint32_t wifiSendOk = 0;
@@ -1707,11 +1721,14 @@ static void rf_handle(void *arg)
   {
     xTaskDelayUntil(&xLastWakeTime, xFrequency);
 
-    wifi_service();
-    if (wifiInactiveUpdatePending && wifiIsOpen && !wifiIsClosing && wifiDriverStarted)
+    const bool shuttingDown = shutdownRequested.load();
+    // 接收器确认关机后会释放链路；睡眠等待期间不能再按退避计时重新关联。
+    if (!shuttingDown)
+      wifi_service();
+    if (!shuttingDown && wifiInactiveUpdatePending && wifiIsOpen && !wifiIsClosing && wifiDriverStarted)
       wifi_apply_inactive_time();
 
-    if (rfRecoveryPending && static_cast<int32_t>(millis() - rfRecoveryAt) >= 0)
+    if (!shuttingDown && rfRecoveryPending && static_cast<int32_t>(millis() - rfRecoveryAt) >= 0)
     {
       if (rf_open_mode(rfRecoveryMode))
       {
@@ -1748,18 +1765,18 @@ static void rf_handle(void *arg)
         const rf::LinkWatch receiverWatch = rf_receiver_watch_snapshot(false);
         const uint32_t now = millis();
         BleTxStateSnapshot bleState = ble_tx_get_state();
-        if (!bleState.recovery_pending && rf::link_watch_expired(receiverWatch, now, config::status.rf.timing))
+        if (!shuttingDown && !bleState.recovery_pending && rf::link_watch_expired(receiverWatch, now, config::status.rf.timing))
         {
           ble_recover_stalled_audio("receiver heartbeat", now - receiverWatch.lastReceiveMs);
           bleState = ble_tx_get_state();
         }
-        else if (!bleState.recovery_pending && bleState.busy &&
+        else if (!shuttingDown && !bleState.recovery_pending && bleState.busy &&
             now - bleState.busy_since >= BLE_TX_STALL_TIMEOUT)
         {
           ble_recover_stalled_audio("credit wait", now - bleState.busy_since);
           bleState = ble_tx_get_state();
         }
-        else if (!bleState.recovery_pending && bleRetrySince != 0 &&
+        else if (!shuttingDown && !bleState.recovery_pending && bleRetrySince != 0 &&
                  now - bleRetrySince >= BLE_TX_RETRY_TIMEOUT)
         {
           ble_recover_stalled_audio("send retry", now - bleRetrySince);
@@ -1769,7 +1786,16 @@ static void rf_handle(void *arg)
         /* 发送(通道暂挂期间跳过,等COC_TX_UNSTALLED通知后再投递,避免EBUSY风暴) */
         if (!bleState.busy && !bleState.recovery_pending)
         {
-          if (audio::encoder::isOn() && now - bleStatusTime < RF_CLIENT_STATUS_PERIOD &&
+          if (shuttingDown)
+          {
+            if (!shutdownAcknowledged.load() && now - shutdownAttemptMs >= rf::SHUTDOWN_RETRY_MS)
+            {
+              shutdownAttemptMs = now;
+              const uint8_t notice = PACKET_TYPE_CLIENT_SHUTDOWN;
+              ble_send(&notice, sizeof(notice));
+            }
+          }
+          else if (audio::encoder::isOn() && now - bleStatusTime < RF_CLIENT_STATUS_PERIOD &&
               (codecInfoPending || now - bleCodecTime >= RF_CODEC_INFO_PERIOD_MS))
           {
             uint32_t revision = 0;
@@ -1793,7 +1819,7 @@ static void rf_handle(void *arg)
             bleStatusPacket->type = PACKET_TYPE_CLIENT_STATUS;
             bleStatusPacket->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
             const power::BatteryStatus battery = power::getBatteryStatus();
-            bleStatusPacket->packet.clientStatus.battery = battery.percent;
+            bleStatusPacket->packet.clientStatus.battery = battery.wirePercent();
             bleStatusPacket->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
             bleStatusPacket->packet.clientStatus.charging = battery.charging ? 1 : 0;
             bleStatusPacket->packet.clientStatus.timing = config::status.rf.timing;
@@ -1872,8 +1898,25 @@ static void rf_handle(void *arg)
       if (wifi_is_connected())
       {
         const uint32_t wifiNow = millis();
+        if (shuttingDown && !shutdownAcknowledged.load() &&
+            wifiNow - shutdownAttemptMs >= rf::SHUTDOWN_RETRY_MS)
+        {
+          shutdownAttemptMs = wifiNow;
+          netbuf *buf = netbuf_new();
+          if (buf != nullptr)
+          {
+            uint8_t *notice = static_cast<uint8_t *>(netbuf_alloc(buf, sizeof(PacketType)));
+            if (notice != nullptr)
+            {
+              *notice = PACKET_TYPE_CLIENT_SHUTDOWN;
+              wifi_send(buf);
+            }
+            else
+              netbuf_delete(buf);
+          }
+        }
         bool codecInfoSent = false;
-        if (audio::encoder::isOn() &&
+        if (!shuttingDown && audio::encoder::isOn() &&
             (codecInfoPending || wifiNow - wifiCodecTime >= RF_CODEC_INFO_PERIOD_MS))
         {
           AudioCodecInfo info = {};
@@ -1903,7 +1946,7 @@ static void rf_handle(void *arg)
           }
         }
         /* 发送 */
-        if (!codecInfoSent && config::status.audio.start)
+        if (!shuttingDown && !codecInfoSent && config::status.audio.start)
         {
           uint8_t size = audio::buffer::getWiFiPacketFront(wifiSendBuffer);
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
@@ -1949,7 +1992,7 @@ static void rf_handle(void *arg)
           }
 #endif
         }
-        if (wifiNow - wifiStatusTime >= RF_CLIENT_STATUS_PERIOD)
+        if (!shuttingDown && wifiNow - wifiStatusTime >= RF_CLIENT_STATUS_PERIOD)
         {
           // 发送状态包
           netbuf *buf = netbuf_new();
@@ -1961,7 +2004,7 @@ static void rf_handle(void *arg)
               packet->type = PACKET_TYPE_CLIENT_STATUS;
               packet->packet.clientStatus.status = PACKET_CLIENT_STATUS_OK;
               const power::BatteryStatus battery = power::getBatteryStatus();
-              packet->packet.clientStatus.battery = battery.percent;
+              packet->packet.clientStatus.battery = battery.wirePercent();
               packet->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
               packet->packet.clientStatus.charging = battery.charging ? 1 : 0;
               packet->packet.clientStatus.timing = config::status.rf.timing;
@@ -1994,8 +2037,9 @@ static void rf_handle(void *arg)
       }
       const rf::LinkWatch receiverWatch = rf_receiver_watch_snapshot(true);
       const uint32_t watchNow = millis();
-      const rf::WifiRecoveryAction recovery = rf::wifi_recovery_action(
-          receiverWatch, watchNow, wifi_is_connected(), wifiPeerRecoveryRequested, config::status.rf.timing);
+      const rf::WifiRecoveryAction recovery = shuttingDown ? rf::WifiRecoveryAction::NONE :
+          rf::wifi_recovery_action(receiverWatch, watchNow, wifi_is_connected(),
+                                   wifiPeerRecoveryRequested, config::status.rf.timing);
       if (recovery == rf::WifiRecoveryAction::RECONNECT ||
           recovery == rf::WifiRecoveryAction::WAIT_FOR_RETRY)
       {
@@ -2074,6 +2118,12 @@ static void rf_handle(void *arg)
 bool rf::isConnected()
 {
   return (bleIsOpen && bleChannel != NULL) || (wifi_is_connected() && !wifiPeerRecoveryRequested);
+}
+
+void rf::requestShutdown()
+{
+  if (isConnected())
+    shutdownRequested.store(true);
 }
 
 void rf::setup()

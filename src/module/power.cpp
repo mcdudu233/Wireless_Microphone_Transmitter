@@ -207,6 +207,8 @@ static void wakeUp()
 
 void power::deepSleep(bool withLight)
 {
+  // 利用现有灯效和防唤醒等待完成关机通知，不在电源任务直接调用无线栈。
+  rf::requestShutdown();
   if (withLight)
   {
     // 闪烁提示并深睡

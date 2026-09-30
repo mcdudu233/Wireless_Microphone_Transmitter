@@ -18,6 +18,8 @@ struct Supply
     now += 100;
     assert(state.percent <= 100 || state.percent == UINT8_MAX);
     assert(!state.charging || (state.usbSupply && state.hasBattery()));
+    assert(state.wirePercent() == (state.hasBattery() ? state.percent :
+                                  state.usbSupply ? power::battery::USB_ONLY : UINT8_MAX));
   }
   void run(unsigned ms)
   {
@@ -136,7 +138,7 @@ static void supply_hysteresis_and_battery_boot()
   assert(!supply.state.usbSupply);
   supply.vcc = 4700;
   supply.run(300);
-  assert(supply.state.usbSupply && !supply.state.hasBattery());
+  assert(supply.state.usbSupply && supply.state.percent == 50 && !supply.state.charging);
   supply.run(3500);
   assert(supply.state.charging);
 
@@ -151,6 +153,31 @@ static void supply_hysteresis_and_battery_boot()
   assert(battery.state.percent >= 54 && battery.state.percent <= 55);
 }
 
+static void charger_attach_retains_battery(uint32_t start)
+{
+  Supply supply;
+  supply.now = start;
+  supply.vcc = 3900;
+  supply.step();
+  assert(supply.state.percent == 50);
+  supply.vcc = 4700;
+  // 覆盖插入充电器的每次采样；不能先上报空电池或 USB 无电池。
+  for (unsigned i = 0; i < 40; ++i)
+  {
+    supply.step(i == 2 ? 1 : 0);
+    assert(supply.state.percent == 50 && supply.state.wirePercent() == 50);
+  }
+  assert(supply.state.charging);
+  supply.vcc = 3900;
+  supply.run(400);
+  assert(!supply.state.usbSupply && supply.state.percent == 50 && !supply.state.charging);
+  // 保留电量不能掩盖真实拔除：CHRG 脉冲仍切到 USB 标识。
+  supply.vcc = 4700;
+  supply.run(400);
+  supply.step(40);
+  assert(!supply.state.hasBattery() && supply.state.wirePercent() == power::battery::USB_ONLY);
+}
+
 int main()
 {
   charging_and_completion();
@@ -158,5 +185,7 @@ int main()
   no_battery_and_hotplug(UINT32_MAX - 1500U, UINT32_MAX - 5U);
   voltage_dropout_and_noise();
   supply_hysteresis_and_battery_boot();
+  charger_attach_retains_battery(0);
+  charger_attach_retains_battery(UINT32_MAX - 399U);
   std::puts("PASS: battery boot, stable charging, completion, 20Hz aliasing, no battery, hotplug, ADC noise/dropout, low battery, USB hysteresis and time/edge rollover");
 }
