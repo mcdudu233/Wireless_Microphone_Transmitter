@@ -110,9 +110,9 @@ void config::setup()
       prefs.putUShort(CONFIG_VERSION_NAME, CONFIG_VERSION_VALUE);
       prefs.putBytes(CONFIG_DATA_NAME, &config, sizeof(ConfigValue));
     }
-    else if (stored_version == 0x0104)
+    else if (stored_version == 0x0104 || stored_version == 0x0200)
     {
-      // v2.0 与 v1.4 配置布局完全一致，升级时保留用户已有设置，仅更新版本号
+      // v2.1 的电池校准布局未变化，升级保留校准；时间参数由接收器下发。
       ConfigValue old_config{};
       if (prefs.getBytesLength(CONFIG_DATA_NAME) == sizeof(old_config) &&
           prefs.getBytes(CONFIG_DATA_NAME, &old_config, sizeof(old_config)) == sizeof(old_config))

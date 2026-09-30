@@ -22,7 +22,7 @@
 #define BLE_RECEIVE_DATA_MAX 512
 // WiFi
 #define WIFI_DRIVER_TASK_STACK 5120 // 实测默认3584B仅余约352B，增加内部RAM余量防止深调用溢出
-#define WIFI_RECONNECT_INITIAL_DELAY 250 // ms，断链后指数退避起始时间
+#define WIFI_RECONNECT_INITIAL_DELAY RF_LINK_RETRY_PERIOD_MS // 可由接收器调整
 #define WIFI_RECONNECT_MAX_DELAY 5000    // ms，保持后台重连而不重启整机
 #define WIFI_SOCKET_RETRY_DELAY 1000     // ms，获取IP后创建本地socket失败的重试间隔
 #define RF_STACK_RECOVERY_DELAY 5000     // ms，协议栈初始化失败后局部重建间隔
@@ -63,6 +63,7 @@ struct __attribute__((packed)) ClientStatusPacket
   AudioGain gain; // 发射端当前实际增益(dB):自动增益/峰值减少模式下动态变化,供接收端跟踪
   int8_t temperature_celsius; // ESP32-S3 片上温度，INT8_MIN 表示读数不可用
   uint8_t charging;            // 1=外部供电且充电引脚有效，0=未充电
+  RFLinkSettings timing;       // 回报实际采用的时间参数
 };
 
 // 服务端控制设备
@@ -72,6 +73,7 @@ struct __attribute__((packed)) ServerControlRFPacket
   RFMode mode;
   RFText ssid;
   RFText password;
+  RFLinkSettings timing;
 };
 
 // 服务端控制音频
@@ -90,7 +92,8 @@ struct __attribute__((packed)) ServerControlAudioPacket
   OpusSettings opus;
 };
 static_assert(sizeof(OpusSettings) == 6, "Opus settings wire format changed");
-static_assert(sizeof(ClientStatusPacket) == 5, "Client status wire format changed");
+static_assert(sizeof(ClientStatusPacket) == 15, "Client status wire format changed");
+static_assert(sizeof(ServerControlRFPacket) == 75, "RF control wire format changed");
 
 // WIFI传输包
 #define PACKET_WIFI_AUDIO_HEAD_SIZE (sizeof(uint8_t) + sizeof(WiFiAudioPacket) - PACKET_WIFI_AUDIO_DATA_MAX_SIZE)

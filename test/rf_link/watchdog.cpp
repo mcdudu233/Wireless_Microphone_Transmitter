@@ -132,3 +132,52 @@ static_assert(RF_CLIENT_STATUS_PERIOD == RF_LINK_HEARTBEAT_PERIOD_MS, "Heartbeat
 static_assert(RF_RECEIVER_LOST_TIMEOUT_MS == RF_LINK_TIMEOUT_MS + RF_LINK_RECONNECT_GRACE_MS,
               "Transmitter fallback no longer matches receiver grace");
 #endif
+
+constexpr bool configurable_deadlines()
+{
+  using Action = rf::WifiRecoveryAction;
+  constexpr uint32_t start = UINT32_MAX - 499;
+  for (uint16_t detection : RF_LINK_DETECT_CHOICES_MS)
+    for (uint16_t grace : RF_LINK_RECONNECT_CHOICES_MS)
+      for (uint16_t startup : RF_LINK_STARTUP_CHOICES_MS)
+      {
+        RFLinkSettings settings = rf_link_settings_default();
+        settings.disconnectMs = detection;
+        settings.reconnectMs = grace;
+        settings.startupMs = startup;
+        if (!rf_link_settings_valid(settings)) return false;
+        LinkWatch watch;
+        link_watch_start(watch, start);
+        if (link_watch_expired(watch, start + uint32_t(startup) - 1U, settings) ||
+            !link_watch_expired(watch, start + uint32_t(startup), settings)) return false;
+        link_watch_receive(watch, start);
+        if (link_watch_expired(watch, start + uint32_t(detection) - 1U, settings) ||
+            !link_watch_expired(watch, start + uint32_t(detection), settings)) return false;
+        if (rf::wifi_recovery_action(watch, start + uint32_t(detection), true, false, settings) != Action::RECONNECT)
+          return false;
+        const uint32_t fallback = uint32_t(detection) + grace;
+        if (rf::wifi_recovery_action(watch, start + fallback - 1U, true, true, settings) != Action::NONE ||
+            rf::wifi_recovery_action(watch, start + fallback, true, true, settings) != Action::PAIR) return false;
+      }
+  return true;
+}
+constexpr bool timing_validation()
+{
+  RFLinkSettings value = rf_link_settings_default();
+  for (uint16_t retry : RF_LINK_RETRY_CHOICES_MS)
+    for (uint16_t ble : RF_LINK_BLE_CHOICES_MS)
+    {
+      value.retryMs = retry; value.bleTimeoutMs = ble;
+      if (!rf_link_settings_valid(value) || ble % 10 != 0) return false;
+    }
+  value.disconnectMs = 0; if (rf_link_settings_valid(value)) return false;
+  value = rf_link_settings_default(); value.retryMs = 251; if (rf_link_settings_valid(value)) return false;
+  value = rf_link_settings_default(); value.startupMs = UINT16_MAX; if (rf_link_settings_valid(value)) return false;
+  value = rf_link_settings_default(); value.bleTimeoutMs = 301; return !rf_link_settings_valid(value);
+}
+static_assert(configurable_deadlines(), "Configured deadlines or wrap-around are ignored");
+static_assert(timing_validation(), "Unsafe RF timing can be accepted");
+static_assert(PACKET_CLIENT_STATUS_SIZE == 16 && PACKET_SERVER_CONTROL_RF_SIZE == 76,
+              "Timing command and status acknowledgement disagree on the wire");
+static_assert(offsetof(ServerControlRFPacket, timing) == 65 && offsetof(ClientStatusPacket, timing) == 5,
+              "Legacy fields moved on the wire");

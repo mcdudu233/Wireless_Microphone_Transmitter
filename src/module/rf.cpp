@@ -65,6 +65,17 @@ static rf::LinkWatch wifiReceiverWatch;
 static rf::LinkWatch bleReceiverWatch;
 static portMUX_TYPE receiverWatchMux = portMUX_INITIALIZER_UNLOCKED;
 static std::atomic<bool> wifiPeerRecoveryRequested{false}; // 电源任务也读取连接状态
+static std::atomic<uint16_t> wifiReconnectBaseMs{RF_LINK_RETRY_PERIOD_MS};
+static bool wifiInactiveUpdatePending = false; // RF 任务拥有；收包只标记，驱动调用留在服务阶段
+
+static void wifi_apply_inactive_time()
+{
+  const uint32_t seconds = (uint32_t(config::status.rf.timing.disconnectMs) + 999U) / 1000U;
+  const esp_err_t err = esp_wifi_set_inactive_time(WIFI_IF_STA, seconds < 3U ? 3U : seconds);
+  if (err != ESP_OK)
+    LOGGER_WARN("WiFi STA inactive-time setup failed: %s", esp_err_to_name(err));
+  wifiInactiveUpdatePending = false;
+}
 
 static void rf_receiver_watch_start(bool wifi)
 {
@@ -174,7 +185,7 @@ static bool wifi_is_connected()
 
 static uint32_t wifi_retry_delay(uint32_t retry)
 {
-  uint32_t delay = WIFI_RECONNECT_INITIAL_DELAY;
+  uint32_t delay = wifiReconnectBaseMs.load();
   uint32_t shifts = retry > 0 ? retry - 1 : 0;
   while (shifts-- > 0 && delay < WIFI_RECONNECT_MAX_DELAY)
   {
@@ -700,9 +711,7 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
     return false;
   }
   wifiDriverStarted = true;
-  err = esp_wifi_set_inactive_time(WIFI_IF_STA, WIFI_STA_INACTIVE_SECONDS);
-  if (err != ESP_OK)
-    LOGGER_WARN("WiFi STA inactive-time setup failed: %s", esp_err_to_name(err));
+  wifi_apply_inactive_time();
 
   // 禁用STA省电模式: 默认的省电模式会让AP缓存数据按DTIM周期突发下发,
   // 接收端40ms的缓冲无法吸收这种抖动, 导致音频"一段一段"断续
@@ -1375,8 +1384,9 @@ static void rf_schedule_stack_recovery(RFMode mode)
 // 超时后回到上电状态。先停止采集并丢弃旧音频，避免下次配对播放断线前的片段。
 static void rf_return_to_pairing()
 {
-  LOGGER_WARN("Receiver not reachable for %u ms; returning to BLE pairing.",
-              RF_RECEIVER_LOST_TIMEOUT_MS);
+  const rf::LinkWatch watch = rf_receiver_watch_snapshot(true);
+  LOGGER_WARN("Receiver not reachable for %lums; returning to BLE pairing.",
+              static_cast<unsigned long>(millis() - watch.lastReceiveMs));
   audio::encoder::off();
   config::status.audio.start = false;
   audio::buffer::restart();
@@ -1421,7 +1431,9 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
   // 配置设备
   case PACKET_TYPE_SERVER_CONTROL_RF:
   {
-    if (len != PACKET_SERVER_CONTROL_RF_SIZE ||
+    constexpr size_t previous_rf_size = PACKET_SERVER_CONTROL_RF_SIZE - sizeof(RFLinkSettings);
+    if ((len != PACKET_SERVER_CONTROL_RF_SIZE && len != previous_rf_size) ||
+        (len == PACKET_SERVER_CONTROL_RF_SIZE && !rf_link_settings_valid(packet->packet.serverControlRF.timing)) ||
         memchr(packet->packet.serverControlRF.ssid, '\0', sizeof(RFText)) == nullptr ||
         memchr(packet->packet.serverControlRF.password, '\0', sizeof(RFText)) == nullptr)
     {
@@ -1436,6 +1448,12 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
       return false;
     }
     // 复制 SSID 和 密码
+    if (len == PACKET_SERVER_CONTROL_RF_SIZE)
+    {
+      config::status.rf.timing = src->timing;
+      wifiReconnectBaseMs = src->timing.retryMs;
+      wifiInactiveUpdatePending = true;
+    }
     if (strcmp(config::status.rf.ssid, src->ssid) != 0)
     {
       strcpy(config::status.rf.ssid, src->ssid);
@@ -1668,6 +1686,8 @@ static void rf_handle(void *arg)
     xTaskDelayUntil(&xLastWakeTime, xFrequency);
 
     wifi_service();
+    if (wifiInactiveUpdatePending && wifiIsOpen && !wifiIsClosing && wifiDriverStarted)
+      wifi_apply_inactive_time();
 
     if (rfRecoveryPending && static_cast<int32_t>(millis() - rfRecoveryAt) >= 0)
     {
@@ -1706,7 +1726,7 @@ static void rf_handle(void *arg)
         const rf::LinkWatch receiverWatch = rf_receiver_watch_snapshot(false);
         const uint32_t now = millis();
         BleTxStateSnapshot bleState = ble_tx_get_state();
-        if (!bleState.recovery_pending && rf::link_watch_expired(receiverWatch, now))
+        if (!bleState.recovery_pending && rf::link_watch_expired(receiverWatch, now, config::status.rf.timing))
         {
           ble_recover_stalled_audio("receiver heartbeat", now - receiverWatch.lastReceiveMs);
           bleState = ble_tx_get_state();
@@ -1753,6 +1773,7 @@ static void rf_handle(void *arg)
             bleStatusPacket->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
             bleStatusPacket->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
             bleStatusPacket->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
+            bleStatusPacket->packet.clientStatus.timing = config::status.rf.timing;
             bleStatusPacket->packet.clientStatus.gain = audio::encoder::isOn()
                                                            ? audio::encoder::getGain()
                                                            : config::status.audio.gain;
@@ -1916,6 +1937,7 @@ static void rf_handle(void *arg)
               packet->packet.clientStatus.battery = (uint8_t)power::getBATPercent();
               packet->packet.clientStatus.temperature_celsius = power::getCpuTemperatureCelsius();
               packet->packet.clientStatus.charging = power::isCharging() ? 1 : 0;
+              packet->packet.clientStatus.timing = config::status.rf.timing;
               // 编码器未启动(仅配对未推流)时上报命令增益,即接收端配置的初始增益
               packet->packet.clientStatus.gain = audio::encoder::isOn()
                                                      ? audio::encoder::getGain()
@@ -1951,7 +1973,7 @@ static void rf_handle(void *arg)
       const rf::LinkWatch receiverWatch = rf_receiver_watch_snapshot(true);
       const uint32_t watchNow = millis();
       const rf::WifiRecoveryAction recovery = rf::wifi_recovery_action(
-          receiverWatch, watchNow, wifi_is_connected(), wifiPeerRecoveryRequested);
+          receiverWatch, watchNow, wifi_is_connected(), wifiPeerRecoveryRequested, config::status.rf.timing);
       if (recovery == rf::WifiRecoveryAction::RECONNECT ||
           recovery == rf::WifiRecoveryAction::WAIT_FOR_RETRY)
       {

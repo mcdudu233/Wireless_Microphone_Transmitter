@@ -1,14 +1,6 @@
 #pragma once
 
-#include <cstdint>
-
-// 两端保持一致：5 次心跳均未到达才判失联，首次建链/协议迁移使用独立宽限。
-#define RF_LINK_HEARTBEAT_PERIOD_MS 200
-#define RF_LINK_TIMEOUT_MS 1000
-#define RF_LINK_STARTUP_TIMEOUT_MS 10000
-#define RF_LINK_POLL_PERIOD_MS 50
-#define RF_LINK_RECONNECT_GRACE_MS 3000
-#define RF_CODEC_INFO_PERIOD_MS 1000
+#include "module/rf_link_settings.h"
 
 namespace rf
 {
@@ -40,20 +32,28 @@ namespace rf
   }
 
   constexpr bool link_watch_expired(const LinkWatch &watch, uint32_t now,
-                                    uint32_t timeout = RF_LINK_TIMEOUT_MS)
+                                    uint32_t timeout = RF_LINK_TIMEOUT_MS,
+                                    uint32_t startupTimeout = RF_LINK_STARTUP_TIMEOUT_MS)
   {
     return watch.active && static_cast<uint32_t>(now - watch.lastReceiveMs) >=
-        (watch.confirmed ? timeout : RF_LINK_STARTUP_TIMEOUT_MS);
+        (watch.confirmed ? timeout : startupTimeout);
+  }
+
+  constexpr bool link_watch_expired(const LinkWatch &watch, uint32_t now,
+                                    RFLinkSettings settings, uint32_t grace = 0)
+  {
+    return link_watch_expired(watch, now, uint32_t(settings.disconnectMs) + grace, settings.startupMs);
   }
 
   enum class WifiRecoveryAction : uint8_t { NONE, WAIT_FOR_RETRY, RECONNECT, PAIR };
 
   constexpr WifiRecoveryAction wifi_recovery_action(const LinkWatch &watch, uint32_t now,
-                                                    bool connected, bool recoveryPending)
+                                                    bool connected, bool recoveryPending,
+                                                    RFLinkSettings settings = rf_link_settings_default())
   {
-    if (link_watch_expired(watch, now, RF_LINK_TIMEOUT_MS + RF_LINK_RECONNECT_GRACE_MS))
+    if (link_watch_expired(watch, now, settings, settings.reconnectMs))
       return WifiRecoveryAction::PAIR;
-    if (!recoveryPending && link_watch_expired(watch, now))
+    if (!recoveryPending && link_watch_expired(watch, now, settings))
       return connected ? WifiRecoveryAction::RECONNECT : WifiRecoveryAction::WAIT_FOR_RETRY;
     return WifiRecoveryAction::NONE;
   }
