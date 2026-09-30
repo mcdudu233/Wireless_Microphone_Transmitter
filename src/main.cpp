@@ -17,7 +17,7 @@ extern "C" void app_main()
   config::setup();
   led::setup();
   power::setup();
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   // debug构建启用系统监控任务,每秒串口输出CPU/内存/电池汇总(见sys.cpp)
   sys::setup();
 #endif

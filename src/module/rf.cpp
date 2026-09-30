@@ -111,7 +111,7 @@ static void rf_note_receiver_packet(bool wifi)
   }
 }
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 struct RfDebugSnapshot
 {
   bool ready;
@@ -1431,6 +1431,26 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
     break;
   }
 
+  case PACKET_TYPE_SERVER_DEVELOPER:
+  {
+    DeveloperSettings settings{};
+    if (!developer_decode_control(data, len, settings) || !config::apply_developer(settings)) return false;
+    DeveloperAckPacket ack{};
+    ack.fingerprint = developer_fingerprint(settings);
+    if (!wifi) ble_send(reinterpret_cast<const uint8_t *>(&ack), sizeof(ack));
+    else
+    {
+      netbuf *buf = netbuf_new();
+      if (buf)
+      {
+        void *payload = netbuf_alloc(buf, sizeof(ack));
+        if (payload) { memcpy(payload, &ack, sizeof(ack)); wifi_send(buf); }
+        else netbuf_delete(buf);
+      }
+    }
+    break;
+  }
+
   // 配置设备
   case PACKET_TYPE_SERVER_CONTROL_RF:
   {
@@ -1670,7 +1690,7 @@ static void rf_handle(void *arg)
   uint32_t bleRetrySince = 0;
   uint32_t wifiStatusTime = millis();
   uint32_t wifiCodecTime = 0;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   uint32_t wifiReportTime = millis();
   uint32_t wifiSendOk = 0;
   uint32_t wifiSendFail = 0;
@@ -1784,7 +1804,7 @@ static void rf_handle(void *arg)
               bleStatusTime = now;
               bleRetrySince = 0;
             }
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
             else
             {
               bleSendFail++;
@@ -1811,7 +1831,7 @@ static void rf_handle(void *arg)
               const uint16_t packetSize = rf::audio_packet::packet_size(
                   bleAudioPacket.frame_size, part, rf::audio_packet::BLE_PAYLOAD_CAPACITY);
               const bool sent = ble_send(reinterpret_cast<const uint8_t *>(&bleAudioPacket), packetSize);
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
               if (sent)
               {
                 bleSendOk++;
@@ -1885,12 +1905,12 @@ static void rf_handle(void *arg)
         if (!codecInfoSent && config::status.audio.start)
         {
           uint8_t size = audio::buffer::getWiFiPacketFront(wifiSendBuffer);
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
           const uint32_t batchStartUs = micros();
 #endif
           for (int part = 0; part < size; part++)
           {
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
             void *packetData = nullptr;
             uint16_t packetLength = 0;
             if (wifiSendBuffer[part] != nullptr)
@@ -1903,7 +1923,7 @@ static void rf_handle(void *arg)
 #endif
             const bool sent = wifi_send(wifiSendBuffer[part]);
             wifiSendBuffer[part] = nullptr;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
             if (sent)
             {
               wifiSendOk++;
@@ -1917,7 +1937,7 @@ static void rf_handle(void *arg)
             (void)sent;
 #endif
           }
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
           if (size > 0)
           {
             const uint32_t batchUs = micros() - batchStartUs;
@@ -2003,7 +2023,7 @@ static void rf_handle(void *arg)
     }
     }
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
     // 每秒汇总一次发送统计(BLE与WiFi共用,当前未激活的一侧计数为零)
     if (millis() - wifiReportTime >= 1000)
     {

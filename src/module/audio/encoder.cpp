@@ -258,7 +258,7 @@ static void encoderTaskGive()
   }
 }
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 static void logI2SClock(i2s_chan_handle_t handle, uint32_t requested_rate, uint32_t mclk_multiple)
 {
   i2s_chan_info_t info = {};
@@ -284,7 +284,7 @@ static void logI2SClock(i2s_chan_handle_t handle, uint32_t requested_rate, uint3
 }
 #endif
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 struct RawPcmStats
 {
   uint32_t left_peak;
@@ -483,7 +483,7 @@ static float dBFromV(float v)
 // 线性增益(正增益=放大,负增益=衰减,0dB直接旁路)。
 // 取代esp_ae_alc:该库对正增益执行峰值跟踪AGC,且输入低于约-70dBFS时
 // 无论增益设多少都会被内置噪声门压成静音(麦克风原始电平约-72dBFS恰在门限之下),
-// 故自实现纯增益,门限语义由上方AGC_NOISE_GATE显式控制。
+// 故自实现纯增益,门限由开发者设置中的噪声门限控制。
 // PCM1822以32位PCM采集；使用double执行增益，避免float的24位尾数截断低位。
 // 饱和限幅防止大增益下int32溢出回绕。
 static void applyGain(const uint32_t *input, uint32_t *output, size_t sample_num, float gain_db)
@@ -532,12 +532,14 @@ static void audioHandle(void *arg)
   // 自动增益
   int32_t *auto_data;
   float auto_gain = 0;
-  const float auto_gain_target = pow10f(AGC_GAIN_TARGET / 20.0f);
-  const float auto_gain_peak = pow10f(AGC_GAIN_PEAK / 20.0f);
+  float auto_gain_target = 0;
+  float auto_gain_peak = 0;
+  int8_t cached_target = INT8_MIN;
+  int8_t cached_peak = INT8_MIN;
   int32_t auto_peak = 0;
   uint32_t auto_avg = 0;
   int8_t last_auto_gain = INT8_MIN;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   uint32_t level_log_time = millis();
   RawPcmStats raw_stats = {};
   uint32_t output_peak = 0;
@@ -574,11 +576,11 @@ static void audioHandle(void *arg)
     {
       size = (uint32_t)i2s_rate / 1000 * AUDIO_ENCODER_POLLING_CYCLE * AUDIO_ENCODER_BIT / 8 * AUDIO_ENCODER_CHANNEL;
       bytes_read = 0;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
       const uint32_t read_start_us = micros();
 #endif
       ret = i2s_channel_read(i2s_rx_handle, i2s_data1, size, &bytes_read, pdMS_TO_TICKS(AUDIO_ENCODER_POLLING_CYCLE * 2));
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
       const uint32_t read_wait_us = micros() - read_start_us;
       read_wait_total_us += read_wait_us;
       read_calls++;
@@ -590,7 +592,7 @@ static void audioHandle(void *arg)
       if (ret == ESP_OK && bytes_read > 0)
       {
         size = bytes_read;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
         frames_read++;
         updateRawPcmStats(i2s_data1, size, raw_stats);
         const uint32_t process_start_us = micros();
@@ -608,6 +610,14 @@ static void audioHandle(void *arg)
         sample_num = size * 8 / AUDIO_ENCODER_BIT / AUDIO_ENCODER_CHANNEL;
         bool in_data1 = true;
         bool frame_valid = true;
+        const DeveloperSettings tuning = config::developer_snapshot();
+        if (cached_target != tuning.agcTarget || cached_peak != tuning.agcPeak)
+        {
+          cached_target = tuning.agcTarget;
+          cached_peak = tuning.agcPeak;
+          auto_gain_target = pow10f(tuning.agcTarget / 20.0f);
+          auto_gain_peak = pow10f(tuning.agcPeak / 20.0f);
+        }
         // 增益:先应用当前增益(自动模式用平滑中的auto_gain,其余用i2s_gain),
         // 再按输入电平更新下一帧增益。自实现线性增益,详见applyGain()注释。
         {
@@ -639,7 +649,7 @@ static void audioHandle(void *arg)
               auto_avg = (uint32_t)(magnitude_sum / ((uint64_t)sample_num * 2));
 
               // 噪声门限: 电平过低时保持当前增益, 避免把底噪放大数十dB形成持续电流声
-              const int32_t gate_level = (int32_t)(INT32_MAX * pow10f(AGC_NOISE_GATE / 20.0f));
+              const int32_t gate_level = (int32_t)(INT32_MAX * pow10f(tuning.noiseGate / 20.0f));
               if (auto_peak > gate_level && auto_avg > 0)
               {
                 // 根据平均电平计算目标增益
@@ -649,18 +659,18 @@ static void audioHandle(void *arg)
                 float new_gain = (target_gain < peak_gain) ? target_gain : peak_gain;
 
                 // 限制增益范围
-                if (new_gain > AGC_GAIN_MAX)
+                if (new_gain > tuning.agcMax)
                 {
-                  new_gain = AGC_GAIN_MAX;
+                  new_gain = tuning.agcMax;
                 }
-                if (new_gain < AGC_GAIN_MIN)
+                if (new_gain < tuning.agcMin)
                 {
-                  new_gain = AGC_GAIN_MIN;
+                  new_gain = tuning.agcMin;
                 }
 
                 // 平滑调整增益
                 float gain_diff = new_gain - auto_gain;
-                float adjustment_rate = (gain_diff > 0) ? AGC_SPEED_ATTACK : AGC_SPEED_RELEASE;
+                float adjustment_rate = (gain_diff > 0) ? (tuning.gainRisePermille / 1000.0f) : (tuning.gainFallPermille / 1000.0f);
                 auto_gain = auto_gain + adjustment_rate * gain_diff;
 
                 const int8_t requested_auto_gain = static_cast<int8_t>(auto_gain);
@@ -694,13 +704,13 @@ static void audioHandle(void *arg)
               {
                 const int32_t peak_i32 = (peak > INT32_MAX) ? INT32_MAX : (int32_t)peak;
                 // 输出峰值 = 输入峰值 + 当前增益,超过上限时按需下调
-                const float allowed = AGC_PEEK_CEILING - dBFromV(peak_i32 * 1.0f / INT32_MAX);
+                const float allowed = tuning.peakCeiling - dBFromV(peak_i32 * 1.0f / INT32_MAX);
                 if (allowed < i2s_gain)
                 {
                   AudioGain new_gain = (AudioGain)allowed;
-                  if (new_gain < AGC_GAIN_MIN)
+                  if (new_gain < tuning.agcMin)
                   {
-                    new_gain = AGC_GAIN_MIN;
+                    new_gain = tuning.agcMin;
                   }
                   if (new_gain != i2s_gain)
                   {
@@ -735,7 +745,7 @@ static void audioHandle(void *arg)
           {
             LOGGER_WARN("Audio Encoder's channel process failed!");
             frame_valid = false;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
             process_errors++;
 #endif
           }
@@ -754,7 +764,7 @@ static void audioHandle(void *arg)
           {
             LOGGER_WARN("Audio Encoder's bit process failed!");
             frame_valid = false;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
             process_errors++;
 #endif
           }
@@ -775,13 +785,13 @@ static void audioHandle(void *arg)
         {
           LOGGER_WARN("Audio codec encode failed: codec=%u pcm=%u.",
                       static_cast<unsigned int>(i2s_codec), static_cast<unsigned int>(size));
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
           process_errors++;
 #endif
           encoderTaskGive();
           continue;
         }
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
         // 输出峰值是诊断量，每约16帧抽样一次即可。
         if ((frames_read & 0x0FU) == 1U)
         {
@@ -806,7 +816,7 @@ static void audioHandle(void *arg)
         {
           LOGGER_WARN("Audio transport frame too large: %lu.", static_cast<unsigned long>(transport_size));
         }
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
         const uint32_t process_us = micros() - process_start_us;
         if (process_us > process_max_us)
         {
@@ -818,7 +828,7 @@ static void audioHandle(void *arg)
       {
         // read_loss++;
         LOGGER_WARN("Audio Encoder's I2S read fail! Time out!");
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
         read_errors++;
 #endif
       }
@@ -826,12 +836,12 @@ static void audioHandle(void *arg)
       {
         // read_loss++;
         LOGGER_WARN("Audio Encoder's I2S read fail! ");
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
         read_errors++;
 #endif
       }
     }
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
     if (millis() - level_log_time >= 1000)
     {
       level_log_time = millis();
@@ -1016,7 +1026,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     encoderControlGive();
     return;
   }
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   logI2SClock(i2s_rx_handle, static_cast<uint32_t>(i2s_rate),
               static_cast<uint32_t>(I2S_MCLK_MULTIPLE_256));
 #endif

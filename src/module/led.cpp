@@ -75,7 +75,7 @@ void led::setup()
 {
   LOGGER_INFO("LED is starting...");
   strip.begin(LED_IO, LED_NUM);
-  brightness(50);
+  brightness(config::developer_snapshot().ledBrightness);
   black();
   LOGGER_INFO("LED is started!");
 }
@@ -160,6 +160,11 @@ void led::queueBootWarningCue()
 void led::updateStatus(bool batteryLow, bool batteryCritical,
                        bool shutdownHeld, uint8_t shutdownProgress, uint32_t nowMs)
 {
+  static int appliedBrightness = -1;
+  const int desiredBrightness = config::developer_snapshot().ledBrightness;
+  if (desiredBrightness != appliedBrightness)
+  { brightness(desiredBrightness); appliedBrightness = desiredBrightness; }
+
   const uint8_t state = radioState.load(std::memory_order_acquire);
   const RFMode mode = static_cast<RFMode>(state >> 2);
   const LinkPhase phase = static_cast<LinkPhase>(state & 0x03);

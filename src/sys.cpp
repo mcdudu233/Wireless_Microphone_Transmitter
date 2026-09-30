@@ -34,7 +34,7 @@ static void system_handle(void *arg)
     tasks_size = uxTaskGetNumberOfTasks();
     tasks = (TaskStatus_t *)malloc(sizeof(TaskStatus_t) * tasks_size);
     tasks_size = uxTaskGetSystemState(tasks, tasks_size, &tasktime);
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
     UBaseType_t minStack = UINT32_MAX;
     char minStackTask[configMAX_TASK_NAME_LEN] = "-";
 #endif
@@ -44,7 +44,7 @@ static void system_handle(void *arg)
 #endif
     for (int i = 0; i < tasks_size; i++)
     {
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
       // 全任务最小栈余量(字节),逼近0即有溢出风险
       // 必须使用快照自带水位:uxTaskGetSystemState已在临界区内计算;
       // 快照后若有任务退出,再经句柄查询会悬空(use-after-free)导致崩溃重启
@@ -85,8 +85,10 @@ static void system_handle(void *arg)
     systemInfo.psramUsedSize = heapInfo.total_allocated_bytes;
     systemInfo.psramTotalSize = heapInfo.total_allocated_bytes + heapInfo.total_free_bytes;
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
     // 调试汇总:每秒一行,双核CPU占用/内存用量与最大空闲块/全任务最小栈余量/电池
+    if (logger::diagnostics_enabled())
+    {
     LOGGER_INFO("System CPU0:%.1f%% CPU1:%.1f%% IRAM:%u/%uKB(blk%uKB) PSRAM:%u/%uKB(blk%uKB) minStack:%s/%uB BAT:%.2fV(%.0f%%) VCC:%.2fV CHG:%d",
                 systemInfo.cpu0Usage, systemInfo.cpu1Usage,
                 (unsigned)(systemInfo.iramUsedSize / 1024), (unsigned)(systemInfo.iramTotalSize / 1024),
@@ -98,6 +100,7 @@ static void system_handle(void *arg)
                 power::getVCCVoltage(), power::isCharging() ? 1 : 0);
     audio::encoder::debug_log_snapshot();
     rf::debug_log_snapshot();
+    }
 #endif
 
 #ifdef SYSTEM_PRINT_INFORMATION

@@ -1,6 +1,10 @@
 #pragma once
 
+#ifndef LOG_LOCAL_LEVEL
+#define LOG_LOCAL_LEVEL 4
+#endif
 #include "Arduino.h"
+#include "module/developer_settings.h"
 #include "esp_log.h"
 
 #define LOGGER_TAG (__FILE_NAME__)
@@ -13,4 +17,6 @@
 namespace logger
 {
   void setup();
+  void apply_developer(const DeveloperSettings &settings);
+  bool diagnostics_enabled();
 }

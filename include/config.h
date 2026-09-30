@@ -2,12 +2,13 @@
 
 #include "cinttypes"
 #include "module/rf_link_settings.h"
+#include "module/developer_settings.h"
 
 // 配置文件名
 #define CONFIG_NAME "config"
 #define CONFIG_DATA_NAME "config"
 #define CONFIG_VERSION_NAME "version"
-#define CONFIG_VERSION_VALUE 0x0201 // 前两位大版本号 后两位小版本号（V2.1）
+#define CONFIG_VERSION_VALUE 0x0202 // 前两位大版本号 后两位小版本号（V2.2）
 
 // USB bcdDevice 用的 BCD 编码版本号，由 CONFIG_VERSION_VALUE 自动派生（大/小版本均限 0~99）
 // 修改版本号时只需修改 CONFIG_VERSION_VALUE，请勿单独改动此处
@@ -207,9 +208,12 @@ namespace config
       bool isCorrected = false;
       float bias = 0;
     } battery;
+    DeveloperSettings developer;
   };
   extern ConfigValue config;
 
   void setup();
   void save();
+  DeveloperSettings developer_snapshot();
+  bool apply_developer(const DeveloperSettings &value);
 }

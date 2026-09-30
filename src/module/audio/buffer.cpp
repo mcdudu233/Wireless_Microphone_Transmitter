@@ -7,7 +7,7 @@ static uint8_t data_pointer;
 static uint32_t data_number;
 static bool data_present = false; // 已有已提交帧(区分空缓冲与序号自然回绕到0)
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 static AudioTxBufferDebugStats wifi_debug_stats = {};
 #endif
 
@@ -106,7 +106,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
   AudioData *newest = getAudioDataFront();
   AudioData *audio = newest;
   const int32_t pending = wifiStarted ? static_cast<int32_t>(newest->num - wifiLastNumber) : 1;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   const uint32_t backlog = pending > 0 ? static_cast<uint32_t>(pending) : 0;
   if (backlog > wifi_debug_stats.max_backlog)
   {
@@ -123,7 +123,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
     audio = getAudioDataFromNumber(wifiLastNumber + 1);
     if (audio == nullptr)
     {
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
       // 只有下一帧已滑出历史窗口才跳到最新帧，并统计真正丢弃的中间帧。
       wifi_debug_stats.skipped_frames += static_cast<uint32_t>(pending) - 1;
 #endif
@@ -147,7 +147,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
       buffer = netbuf_new();
       if (buffer == NULL)
       {
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
         wifi_debug_stats.allocation_errors++;
 #endif
         // 释放之前已分配的资源
@@ -167,7 +167,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
       CompactAudioPacket *packet = static_cast<CompactAudioPacket *>(netbuf_alloc(buffer, packet_size));
       if (packet == NULL)
       {
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
         wifi_debug_stats.allocation_errors++;
 #endif
         // 释放当前buffer
@@ -184,7 +184,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
       }
       fillPacket(*packet, *audio, part, true);
     }
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
     wifi_debug_stats.frames++;
     wifi_debug_stats.parts += part_max;
     wifi_debug_stats.payload_bytes += audio->size;
@@ -199,7 +199,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
   }
 }
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 void audio::buffer::getWiFiDebugStats(AudioTxBufferDebugStats &stats)
 {
   stats = wifi_debug_stats;
@@ -293,7 +293,7 @@ void audio::buffer::restart()
   bleSendNumber = 0;
   bleSendPart = 0;
   bleSendPartMax = 0;
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   wifi_debug_stats = {};
 #endif
 }

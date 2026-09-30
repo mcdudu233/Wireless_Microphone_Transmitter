@@ -42,11 +42,12 @@ static void power_handle(void *arg)
     // 与接收器保持连接期间(含音频传输)不计入自动睡眠计时;
     // 仅从断开时刻起计时,超时仍未重连才深睡
     unsigned long nowTime = millis();
+    const DeveloperSettings tuning = config::developer_snapshot();
     if (rf::isConnected())
     {
       waitLastTime = nowTime;
     }
-    else if (nowTime - waitLastTime > SLEEP_WAIT_TIME)
+    else if (tuning.sleepMinutes != 0 && nowTime - waitLastTime > uint32_t(tuning.sleepMinutes) * 60000U)
     {
       power::deepSleep();
     }

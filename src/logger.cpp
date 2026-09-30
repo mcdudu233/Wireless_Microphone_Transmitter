@@ -1,4 +1,23 @@
 #include "logger.h"
+#include "esp_log.h"
+#include <atomic>
+
+static std::atomic<bool> diagnostic_logging{true};
+
+bool logger::diagnostics_enabled() { return diagnostic_logging.load(std::memory_order_relaxed); }
+
+void logger::apply_developer(const DeveloperSettings &settings)
+{
+  diagnostic_logging.store(settings.diagnostics, std::memory_order_relaxed);
+#if defined(BUILD_RELEASE)
+  const esp_log_level_t default_level = ESP_LOG_WARN;
+#else
+  const esp_log_level_t default_level = ESP_LOG_INFO;
+#endif
+  const esp_log_level_t levels[] = {default_level, ESP_LOG_NONE, ESP_LOG_WARN, ESP_LOG_INFO, ESP_LOG_DEBUG};
+  esp_log_level_set("*", levels[settings.logLevel <= 4 ? settings.logLevel : 0]);
+}
+
 
 #include "esp_system.h"
 

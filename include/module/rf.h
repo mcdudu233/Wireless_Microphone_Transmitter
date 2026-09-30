@@ -140,6 +140,8 @@ enum PacketType : uint8_t
   PACKET_TYPE_CLIENT_CODEC_INFO = 7,
   PACKET_TYPE_WIFI_COMPACT_AUDIO = 8,
   PACKET_TYPE_BLE_COMPACT_AUDIO = 9,
+  PACKET_TYPE_SERVER_DEVELOPER = 10,
+  PACKET_TYPE_CLIENT_DEVELOPER_ACK = 11,
 };
 struct __attribute__((packed)) Packet
 {
@@ -160,7 +162,7 @@ struct __attribute__((packed)) Packet
 namespace rf
 {
   void setup();
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   void debug_log_snapshot();
 #endif
   // 是否与接收器保持连接(BLE通道已建立或WiFi socket可用)

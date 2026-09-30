@@ -25,7 +25,7 @@ struct AudioData
   uint8_t data[AUDIO_TRANSPORT_MAX_DATA_SIZE];
 };
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 struct AudioTxBufferDebugStats
 {
   uint32_t frames;
@@ -73,7 +73,7 @@ namespace audio::buffer
   // 确认getBLEPacket返回的分片已成功交给协议栈,推进发送进度
   void confirmBLEPacketSent();
 
-#ifdef BUILD_DEBUG
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   // 读取并清零WiFi音频分包统计。
   void getWiFiDebugStats(AudioTxBufferDebugStats &stats);
 #endif
