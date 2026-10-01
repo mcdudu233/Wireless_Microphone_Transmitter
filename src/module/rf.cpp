@@ -12,6 +12,7 @@
 *****************************/
 #include "esp_mac.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #include "esp_event.h"
 #include "lwip/err.h"
 #include "lwip/api.h"
@@ -587,7 +588,8 @@ static void wifi_close()
   }
   if (wifiNetIF != nullptr)
   {
-    esp_netif_destroy(wifiNetIF);
+    // 与 create_default_wifi_sta 配对，清掉默认回调和 WiFi 驱动对象。
+    esp_netif_destroy_default_wifi(wifiNetIF);
     wifiNetIF = nullptr;
   }
 
@@ -744,6 +746,9 @@ extern "C" void ble_store_config_init(void);
 static bool bleIsOpen = false;
 static bool bleIsClosing = false;
 static bool bleIsAdvertising = false;
+static std::atomic<bool> bleSynced{false};
+static std::atomic<bool> bleAdvertisingPending{false};
+static uint32_t bleAdvertisingRetryAt = 0; // 仅由 RF 任务读写
 static uint16_t bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
 static ble_l2cap_chan *bleChannel = NULL;
 static std::atomic<uint16_t> blePeerMtu{0};
@@ -982,6 +987,8 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
   // 连接事件
   case BLE_GAP_EVENT_CONNECT:
   {
+    // 无论连接成功还是失败，控制器都已结束本轮广播。
+    bleIsAdvertising = false;
     if (event->connect.status == 0)
     {
       // 设置蓝牙控制器包长提升性能
@@ -995,13 +1002,7 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
       bleConnectionHandle = event->connect.conn_handle;
       if (!bleIsClosing && bleIsOpen)
         led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
-      // 创建 L2CAP 服务器
-      rc = ble_l2cap_create_server(BLE_L2CAP_PSM, BLE_L2CAP_MTU, ble_l2cap_handler, NULL);
-
-      if (rc != 0)
-      {
-        LOGGER_WARN("BLE failed to create config L2CAP server: %d", rc);
-      }
+      // L2CAP 服务在本次协议栈启动时注册，重连时继续使用。
       ble_stop_advertising();
       // 记录实际连接间隔(吞吐诊断:7.5ms间隔应显示conn_itvl=6)
       ble_gap_conn_desc conn_desc;
@@ -1018,7 +1019,7 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
     else
     {
       // 连接失败
-      ble_start_advertising();
+      bleAdvertisingPending = true;
       LOGGER_WARN("BLE connected failed! status %d", event->connect.status);
     }
     break;
@@ -1037,7 +1038,7 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
     if (!bleIsClosing && bleIsOpen)
     {
       led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
-      ble_start_advertising();
+      bleAdvertisingPending = true;
     }
     LOGGER_INFO("BLE disconnected. reason=%d", event->disconnect.reason);
     break;
@@ -1088,8 +1089,7 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
     // 主动关闭协议栈或已建立 GAP 连接时不能重启广告。
     if (!bleIsClosing && bleIsOpen && bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE)
     {
-      ble_start_advertising();
-      LOGGER_INFO("BLE restart to advertising!");
+      bleAdvertisingPending = true;
     }
     break;
   }
@@ -1107,6 +1107,8 @@ static void ble_on_reset(int reason)
 {
   LOGGER_WARN("BLE reset, reason: %d", reason);
   bleIsAdvertising = false;
+  bleSynced = false;
+  bleAdvertisingPending = true;
   bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
   bleChannel = NULL;
   rf_receiver_watch_stop(false);
@@ -1137,8 +1139,10 @@ static void ble_on_sync(void)
     LOGGER_WARN("BLE set default phy failed! rc=%d", rc);
   }
 
+  bleSynced = true;
   // 开始广告
-  ble_start_advertising();
+  // 由 RF 任务在另一个事件上下文启动，失败时仍能重试。
+  bleAdvertisingPending = true;
 }
 
 void ble_host_task(void *param)
@@ -1151,6 +1155,7 @@ void ble_host_task(void *param)
 
 static void ble_stop_advertising()
 {
+  bleAdvertisingPending = false;
   if (bleIsAdvertising)
   {
     ble_gap_adv_stop();
@@ -1160,6 +1165,8 @@ static void ble_stop_advertising()
 
 static void ble_start_advertising()
 {
+  if (!bleIsOpen || bleIsClosing || !bleSynced)
+    return;
   if (!bleIsAdvertising && bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE)
   {
     struct ble_gap_adv_params adv_params;
@@ -1208,8 +1215,22 @@ static void ble_start_advertising()
     }
 
     bleIsAdvertising = true;
+    bleAdvertisingPending = false;
     led::setRadioState(RF_MODE_BLE, led::LinkPhase::WAITING);
   }
+}
+
+// 主机同步/断连回调只请求广告；暂时失败不能永久停在蓝色待连接状态。
+static void ble_service_advertising()
+{
+  if (!bleIsOpen || bleIsClosing || !bleSynced ||
+      bleConnectionHandle != BLE_HS_CONN_HANDLE_NONE || !bleAdvertisingPending)
+    return;
+  const uint32_t now = millis();
+  if (static_cast<int32_t>(now - bleAdvertisingRetryAt) < 0)
+    return;
+  bleAdvertisingRetryAt = now + RF_LINK_RETRY_PERIOD_MS;
+  ble_start_advertising();
 }
 
 static bool ble_close()
@@ -1239,8 +1260,13 @@ static bool ble_close()
     }
 
     // 清理全局状态
+    bleIsAdvertising = false;
+    bleSynced = false;
+    bleAdvertisingPending = false;
     bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
     bleChannel = NULL;
+    blePeerMtu = 0;
+    xQueueReset(bleReceiveQueue);
     rf_receiver_watch_stop(false);
     ble_tx_reset_transport_state();
     bleIsOpen = false;
@@ -1255,7 +1281,8 @@ static bool ble_open()
   led::setRadioState(RF_MODE_BLE, led::LinkPhase::CONNECTING);
   if (bleIsOpen)
   {
-    ble_close();
+    if (!ble_close())
+      return false;
   }
 
   // 初始化 NimBLE
@@ -1274,10 +1301,23 @@ static bool ble_open()
   ble_hs_cfg.reset_cb = ble_on_reset;
   ble_hs_cfg.sync_cb = ble_on_sync;
 
+  // 每次初始化只注册一次；GAP 重连不重复占用唯一的 CoC 服务槽位。
+  const int rc = ble_l2cap_create_server(BLE_L2CAP_PSM, BLE_L2CAP_MTU, ble_l2cap_handler, NULL);
+  if (rc != 0)
+  {
+    LOGGER_WARN("BLE failed to create config L2CAP server: %d", rc);
+    nimble_port_deinit();
+    return false;
+  }
+  bleSynced = false;
+  bleIsAdvertising = false;
+  bleAdvertisingPending = false;
+  bleAdvertisingRetryAt = millis();
+  // 主机任务可能在 init 返回前就调用 sync_cb，先发布完整的打开状态。
+  bleIsOpen = true;
   // 启动 NimBLE 主机任务
   nimble_port_freertos_init(ble_host_task);
 
-  bleIsOpen = true;
   LOGGER_INFO("BLE is started.");
   return true;
 }
@@ -1725,6 +1765,8 @@ static void rf_handle(void *arg)
     // 接收器确认关机后会释放链路；睡眠等待期间不能再按退避计时重新关联。
     if (!shuttingDown)
       wifi_service();
+    if (!shuttingDown)
+      ble_service_advertising();
     if (!shuttingDown && wifiInactiveUpdatePending && wifiIsOpen && !wifiIsClosing && wifiDriverStarted)
       wifi_apply_inactive_time();
 

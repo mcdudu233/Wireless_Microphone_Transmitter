@@ -1,5 +1,16 @@
 # 断连检测回归验证
 
+`switch_run.py` 提取生产 `rf.cpp` 的 BLE 初始化、GAP 回调、广播服务、关闭和
+WiFi 清理函数，覆盖主机提前同步、广播临时失败重试、30 次 GAP 重连和
+30 次完整协议栈开关、旧命令队列隔离、关闭/初始化失败、时钟溢出和默认
+WiFi 接口的驱动/回调释放。需要 Microsoft Visual Studio C++ Build Tools：
+
+```powershell
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" test/rf_link/switch_run.py --output "$env:TEMP\wm_rf_switch_transmitter"
+```
+
+主机回归不能验证空中协商、指示灯和堆栈余量，仍需持续推流时实机反复切换协议。
+
 `watchdog.cpp` 直接使用生产固件的 `rf_link_watch.h` 和 RF 常量，以编译期断言
 覆盖无音频心跳、首次建链/协议迁移宽限、持续失联回退、迟到包、不同设备/协议
 隔离，以及约 49.7 天的 `millis()` 溢出。新增所有可选断连、重连、建链时间

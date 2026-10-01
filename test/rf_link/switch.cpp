@@ -1,0 +1,171 @@
+#include "module/rf.h"
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+template<class... T> void log_message(T...) {}
+#define LOGGER_INFO(...) log_message(__VA_ARGS__)
+#define LOGGER_WARN(...) log_message(__VA_ARGS__)
+#define LOGGER_ERROR(...) log_message(__VA_ARGS__)
+#define portENTER_CRITICAL(...) ((void)0)
+#define portEXIT_CRITICAL(...) ((void)0)
+constexpr uint16_t BLE_HS_CONN_HANDLE_NONE = UINT16_MAX;
+constexpr int BLE_GAP_EVENT_CONNECT = 1, BLE_GAP_EVENT_DISCONNECT = 2, BLE_GAP_EVENT_CONN_UPDATE = 3;
+constexpr int BLE_GAP_EVENT_PHY_UPDATE_COMPLETE = 4, BLE_GAP_EVENT_DATA_LEN_CHG = 5, BLE_GAP_EVENT_ADV_COMPLETE = 6;
+constexpr int BLE_GAP_LE_PHY_2M_MASK = 2, BLE_OWN_ADDR_PUBLIC = 0, BLE_HS_FOREVER = -1;
+constexpr int BLE_HS_ADV_TX_PWR_LVL_AUTO = 127, BLE_HS_ADV_F_DISC_GEN = 2, BLE_HS_ADV_F_BREDR_UNSUP = 4;
+constexpr int BLE_GAP_CONN_MODE_UND = 2, BLE_GAP_DISC_MODE_GEN = 2;
+struct ble_l2cap_chan {};
+struct ble_l2cap_event {};
+struct ble_gap_conn_desc {
+  int conn_handle = 1, conn_itvl = 6, conn_latency = 0, supervision_timeout = 30;
+  struct { int encrypted = 0, authenticated = 0, bonded = 0; } sec_state;
+};
+struct ble_gap_event {
+  int type = 0;
+  struct { int status = 0; uint16_t conn_handle = 1; } connect;
+  struct { ble_gap_conn_desc conn; int reason = 0; } disconnect;
+  struct { int status = 0, conn_handle = 1; } conn_update;
+  struct { int status = 0, conn_handle = 1, tx_phy = 2, rx_phy = 2; } phy_updated;
+  struct { int conn_handle = 1, max_tx_octets = 251, max_tx_time = 2120,
+               max_rx_octets = 251, max_rx_time = 2120; } data_len_chg;
+};
+struct ble_gap_adv_params { int conn_mode, disc_mode; };
+struct ble_hs_adv_fields {
+  uint8_t *name;
+  size_t name_len;
+  int name_is_complete, tx_pwr_lvl_is_present, tx_pwr_lvl, flags;
+};
+struct { void (*reset_cb)(int) = nullptr; void (*sync_cb)() = nullptr; } ble_hs_cfg;
+namespace led {
+  enum class LinkPhase { CONNECTING, WAITING };
+  static LinkPhase phase;
+  void setRadioState(RFMode mode, LinkPhase value) { assert(mode == RF_MODE_BLE); phase = value; }
+}
+static uint32_t clockMs;
+static uint32_t millis() { return clockMs; }
+static bool bleIsOpen, bleIsClosing, bleIsAdvertising;
+static std::atomic<bool> bleSynced{false}, bleAdvertisingPending{false};
+static uint32_t bleAdvertisingRetryAt;
+static uint16_t bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
+static ble_l2cap_chan *bleChannel;
+static std::atomic<uint16_t> blePeerMtu{0};
+static int bleReceiveQueue;
+static unsigned queuedCommands, queueResets, initCalls, serverCalls, advCalls;
+static int stopError, initError, serverError, advError;
+static bool portInitialized, serverRegistered, hostRunning, controllerAdvertising, earlySync = true;
+static void rf_receiver_watch_stop(bool) {}
+static void ble_tx_reset_transport_state() {}
+static void xQueueReset(int) { queuedCommands = 0; ++queueResets; }
+static int ble_hs_hci_util_set_data_len(int, int, int) { return 0; }
+static int ble_gap_conn_find(int handle, ble_gap_conn_desc *desc) { *desc = {}; desc->conn_handle = handle; return 0; }
+static int ble_svc_gap_device_name_set(const char *name) { assert(std::strcmp(name, BLE_NAME) == 0); return 0; }
+static const char *ble_svc_gap_device_name() { return BLE_NAME; }
+static int ble_gap_set_prefered_default_le_phy(int, int) { return 0; }
+static int ble_gap_adv_stop() { controllerAdvertising = false; return 0; }
+static int ble_gap_adv_set_fields(const ble_hs_adv_fields *fields) {
+  assert(!controllerAdvertising && fields->name_is_complete && fields->name_len == std::strlen(BLE_NAME));
+  return 0;
+}
+static int ble_gap_handler(ble_gap_event *, void *);
+static int ble_gap_adv_start(int, void *, int, ble_gap_adv_params *params, int (*)(ble_gap_event *, void *), void *) {
+  assert(bleIsOpen && bleSynced && hostRunning && serverRegistered && !bleIsClosing);
+  assert(bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE && params->conn_mode == BLE_GAP_CONN_MODE_UND);
+  ++advCalls;
+  if (advError) { --advError; return 2; }
+  controllerAdvertising = true; return 0;
+}
+using esp_err_t = int;
+constexpr int ESP_OK = 0, ESP_ERR_WIFI_NOT_STARTED = 1, ESP_ERR_WIFI_NOT_INIT = 2;
+constexpr int WIFI_EVENT = 1, IP_EVENT = 2, ESP_EVENT_ANY_ID = -1;
+static const char *esp_err_to_name(int) { return "fake"; }
+static int nimble_port_init() { assert(!portInitialized); ++initCalls; if (initError) return initError; portInitialized = true; return 0; }
+static int nimble_port_stop() { assert(bleIsClosing); if (stopError) return stopError; hostRunning = false; return 0; }
+static int nimble_port_deinit() { assert(portInitialized && !hostRunning); portInitialized = serverRegistered = false; return 0; }
+static void ble_store_config_init() { assert(portInitialized); }
+static int ble_l2cap_handler(ble_l2cap_event *, void *) { return 0; }
+static int ble_l2cap_create_server(int, int, int (*)(ble_l2cap_event *, void *), void *) {
+  assert(portInitialized && !serverRegistered); ++serverCalls;
+  if (serverError) return serverError;
+  serverRegistered = true; return 0;
+}
+static void ble_host_task(void *) {}
+static void nimble_port_freertos_init(void (*)(void *)) {
+  assert(bleIsOpen && !bleIsClosing && portInitialized && serverRegistered);
+  hostRunning = true;
+  if (earlySync) ble_hs_cfg.sync_cb();
+}
+static void ble_start_advertising();
+static void ble_stop_advertising();
+static bool wifiIsOpen, wifiIsClosing, wifiDriverInitialized, wifiDriverStarted;
+static bool wifiEventHandlerRegistered, wifiIPHandlerRegistered, wifiSocketClosePending;
+static uint32_t wifiRetryTime, wifiIP, wifiGatewayIP, wifiReconnectAt;
+static int wifiHandleInstance1, wifiHandleInstance2;
+static std::atomic<bool> wifiPeerRecoveryRequested{false};
+enum class WifiLinkState { OFF, STOPPING };
+static WifiLinkState wifiLinkState;
+struct Netif { bool alive = true, driver = true, handlers = true; } netif;
+static Netif *wifiNetIF;
+static unsigned interfaceDestructions;
+static bool wifi_socket_close() { return true; }
+static int esp_event_handler_instance_unregister(int, int, int) { return ESP_OK; }
+static int esp_wifi_stop() { assert(wifiIsClosing); return ESP_OK; }
+static int esp_wifi_deinit() { return ESP_OK; }
+static void esp_netif_destroy(Netif *iface) { assert(iface == &netif && iface->alive); iface->alive = false; }
+static void esp_netif_destroy_default_wifi(Netif *iface) {
+  assert(iface == &netif && iface->driver && iface->handlers);
+  iface->driver = iface->handlers = false; ++interfaceDestructions; esp_netif_destroy(iface);
+}
+#include "rf_production.h"
+
+int main() {
+  assert(ble_open());
+  assert(bleIsOpen && bleSynced && bleAdvertisingPending && !bleIsAdvertising);
+  advError = 1; ble_service_advertising();
+  assert(advCalls == 1 && !bleIsAdvertising && bleAdvertisingPending && led::phase == led::LinkPhase::CONNECTING);
+  clockMs += RF_LINK_RETRY_PERIOD_MS - 1; ble_service_advertising(); assert(advCalls == 1);
+  ++clockMs; ble_service_advertising();
+  assert(advCalls == 2 && bleIsAdvertising && !bleAdvertisingPending && controllerAdvertising);
+  ble_gap_event failed{}; failed.type = BLE_GAP_EVENT_CONNECT; failed.connect.status = 2;
+  controllerAdvertising = false; ble_gap_handler(&failed, nullptr);
+  assert(!bleIsAdvertising && bleAdvertisingPending);
+  clockMs += RF_LINK_RETRY_PERIOD_MS; ble_service_advertising();
+  assert(bleIsAdvertising && controllerAdvertising);
+  const unsigned registered = serverCalls;
+  for (unsigned n = 0; n < 30; ++n) {
+    ble_gap_event event{}; event.type = BLE_GAP_EVENT_CONNECT;
+    controllerAdvertising = false; ble_gap_handler(&event, nullptr);
+    assert(bleConnectionHandle == 1 && !bleIsAdvertising && serverCalls == registered);
+    event.type = BLE_GAP_EVENT_DISCONNECT;
+    ble_gap_handler(&event, nullptr);
+    assert(bleConnectionHandle == BLE_HS_CONN_HANDLE_NONE && bleAdvertisingPending && !controllerAdvertising);
+    clockMs += RF_LINK_RETRY_PERIOD_MS; ble_service_advertising();
+    assert(bleIsAdvertising && controllerAdvertising);
+  }
+  queuedCommands = 4; blePeerMtu = 4096;
+  assert(ble_close());
+  assert(!bleIsOpen && !bleSynced && !bleIsAdvertising && !bleAdvertisingPending && !queuedCommands && !blePeerMtu);
+  assert(queueResets == 1);
+  earlySync = false; assert(ble_open());
+  ble_service_advertising(); assert(!bleIsAdvertising);
+  ble_on_sync(); ble_service_advertising(); assert(bleIsAdvertising);
+  ble_on_reset(1); controllerAdvertising = false;
+  assert(!bleSynced); ble_service_advertising(); assert(!bleIsAdvertising);
+  ble_on_sync(); clockMs += RF_LINK_RETRY_PERIOD_MS; ble_service_advertising(); assert(bleIsAdvertising);
+  const unsigned before = initCalls; stopError = 2;
+  assert(!ble_open() && initCalls == before && bleIsOpen && !bleIsClosing);
+  stopError = 0; assert(ble_close());
+  serverError = 6; assert(!ble_open() && !bleIsOpen && !portInitialized);
+  serverError = 0; initError = 8; assert(!ble_open() && !bleIsOpen);
+  initError = 0; earlySync = true;
+  for (unsigned n = 0; n < 30; ++n) { assert(ble_open()); ble_service_advertising(); assert(ble_close()); }
+  clockMs = UINT32_MAX - 100; assert(ble_open()); advError = 1; ble_service_advertising();
+  clockMs += RF_LINK_RETRY_PERIOD_MS; ble_service_advertising(); assert(bleIsAdvertising);
+  assert(ble_close());
+  wifiIsOpen = wifiDriverInitialized = wifiDriverStarted = wifiEventHandlerRegistered = wifiIPHandlerRegistered = true;
+  wifiNetIF = &netif; wifi_close();
+  assert(interfaceDestructions == 1 && !netif.driver && !netif.handlers && wifiNetIF == nullptr && !wifiIsOpen);
+  wifi_close(); assert(interfaceDestructions == 1);
+  std::puts("PASS: repeated BLE connection/stack cycles and WiFi cleanup");
+}
