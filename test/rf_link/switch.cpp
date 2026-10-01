@@ -39,9 +39,29 @@ struct ble_hs_adv_fields {
 };
 struct { void (*reset_cb)(int) = nullptr; void (*sync_cb)() = nullptr; } ble_hs_cfg;
 namespace led {
-  enum class LinkPhase { CONNECTING, WAITING };
+  enum class LinkPhase { CONNECTING, WAITING, CONNECTED };
   static LinkPhase phase;
-  void setRadioState(RFMode mode, LinkPhase value) { assert(mode == RF_MODE_BLE); phase = value; }
+  void setRadioState(RFMode, LinkPhase value) { phase = value; }
+  void notifyHandover() {}
+}
+config::StatusValue config::status;
+namespace audio {
+  namespace encoder {
+    static bool active;
+    static unsigned starts, stops;
+    static AudioRate captureRate;
+    void off() { active = false; ++stops; }
+    bool isOn() { return active; }
+    void on(AudioChannel, AudioRate rate, AudioBit, AudioCodec, AudioMode, AudioGain, bool, bool, OpusSettings) {
+      active = true; captureRate = rate; ++starts;
+    }
+    void setMode(AudioMode) {}
+    void setGain(AudioGain) {}
+  }
+  namespace buffer {
+    static unsigned staleFrames, restarts;
+    void restart() { staleFrames = 0; ++restarts; }
+  }
 }
 static uint32_t clockMs;
 static uint32_t millis() { return clockMs; }
@@ -55,7 +75,13 @@ static int bleReceiveQueue;
 static unsigned queuedCommands, queueResets, initCalls, serverCalls, advCalls;
 static int stopError, initError, serverError, advError;
 static bool portInitialized, serverRegistered, hostRunning, controllerAdvertising, earlySync = true;
-static void rf_receiver_watch_stop(bool) {}
+static rf::LinkWatch wifiReceiverWatch, bleReceiverWatch;
+static bool codecInfoPending, rfRecoveryPending, wifiInactiveUpdatePending;
+static RFMode rfRecoveryMode = RF_MODE_BLE;
+static uint32_t rfRecoveryAt;
+static std::atomic<uint16_t> wifiReconnectBaseMs{RF_LINK_RETRY_PERIOD_MS};
+static std::atomic<bool> shutdownRequested{false};
+static void rf_note_receiver_packet(bool) {}
 static void ble_tx_reset_transport_state() {}
 static void xQueueReset(int) { queuedCommands = 0; ++queueResets; }
 static int ble_hs_hci_util_set_data_len(int, int, int) { return 0; }
@@ -117,7 +143,114 @@ static void esp_netif_destroy_default_wifi(Netif *iface) {
   assert(iface == &netif && iface->driver && iface->handlers);
   iface->driver = iface->handlers = false; ++interfaceDestructions; esp_netif_destroy(iface);
 }
+static unsigned wifiOpenCalls;
+static bool failWifiOpen;
+static void rf_receiver_watch_start(bool);
+static bool wifi_open(const char *ssid, const char *password, RFMode mode) {
+  assert(rf_mode_uses_wifi(mode) && !bleIsOpen && !wifiIsOpen);
+  assert(!audio::encoder::active && !config::status.audio.start && !audio::buffer::staleFrames);
+  assert(std::strcmp(ssid, "MicRx") == 0 && std::strcmp(password, "test password") == 0);
+  ++wifiOpenCalls;
+  // Model esp_wifi_init returning ESP_ERR_NO_MEM after its partial allocations are cleaned up.
+  if (failWifiOpen) return false;
+  netif = {};
+  wifiNetIF = &netif;
+  wifiIsOpen = wifiDriverInitialized = wifiDriverStarted = true;
+  wifiEventHandlerRegistered = wifiIPHandlerRegistered = true;
+  rf_receiver_watch_start(true);
+  return true;
+}
+static bool ble_close();
+namespace rf {
+  bool isConnected() { return wifiIsOpen || bleChannel != nullptr; }
+}
 #include "rf_production.h"
+
+static bool change_mode(RFMode mode, bool wifi) {
+  uint8_t storage[PACKET_SERVER_CONTROL_RF_SIZE]{};
+  Packet *command = reinterpret_cast<Packet *>(storage);
+  command->type = PACKET_TYPE_SERVER_CONTROL_RF;
+  command->packet.serverControlRF.mode = mode;
+  std::strcpy(command->packet.serverControlRF.ssid, "MicRx");
+  std::strcpy(command->packet.serverControlRF.password, "test password");
+  command->packet.serverControlRF.timing = rf_link_settings_default();
+  return rf_receive_packet(storage, sizeof(storage), wifi);
+}
+static bool resume_audio(bool wifi) {
+  uint8_t storage[PACKET_SERVER_CONTROL_AUDIO_SIZE]{};
+  Packet *command = reinterpret_cast<Packet *>(storage);
+  command->type = PACKET_TYPE_SERVER_CONTROL_AUDIO;
+  auto &control = command->packet.serverControlAudio;
+  control.start = true;
+  control.rate = config::status.audio.rate;
+  control.bit = config::status.audio.bit;
+  control.channel = config::status.audio.channel;
+  control.codec = config::status.audio.codec;
+  control.opus = opus_settings_default();
+  return rf_receive_packet(storage, sizeof(storage), wifi);
+}
+static void start_old_audio() {
+  config::status.audio.start = audio::encoder::active = true;
+  config::status.audio.rate = AUDIO_RATE_192000;
+  config::status.audio.bit = AUDIO_BIT_32;
+  config::status.audio.channel = AUDIO_CHANNEL_STEREO;
+  audio::buffer::staleFrames = 8;
+}
+static void switching_regression() {
+  assert(ble_open());
+  for (unsigned n = 0; n < 30; ++n) {
+    start_old_audio();
+    assert(change_mode(RF_MODE_AUTO, false));
+    assert(config::status.rf.mode == RF_MODE_AUTO && !bleIsOpen && wifiIsOpen);
+    assert(!config::status.audio.start && !audio::encoder::active && !audio::buffer::staleFrames);
+    assert(resume_audio(true) && audio::encoder::active && config::status.audio.start);
+    assert(change_mode(RF_MODE_WIFI_LR, true));
+    assert(!audio::encoder::active && !config::status.audio.start);
+    assert(config::status.audio.rate == AUDIO_RATE_48000 && config::status.audio.bit == AUDIO_BIT_16 &&
+           config::status.audio.channel == AUDIO_CHANNEL_SINGLE);
+    assert(resume_audio(true) && audio::encoder::captureRate == AUDIO_RATE_48000);
+    assert(change_mode(RF_MODE_BLE, true));
+    assert(config::status.rf.mode == RF_MODE_BLE && bleIsOpen && !wifiIsOpen);
+    assert(!audio::encoder::active && !config::status.audio.start);
+    assert(resume_audio(false));
+  }
+  // Same-mode retries must keep a valid audio stream and avoid rebuilding the driver.
+  unsigned starts = audio::encoder::starts, stops = audio::encoder::stops, opens = wifiOpenCalls;
+  assert(change_mode(RF_MODE_BLE, false));
+  assert(audio::encoder::active && starts == audio::encoder::starts && stops == audio::encoder::stops);
+  assert(change_mode(RF_MODE_AUTO, false));
+  assert(resume_audio(true));
+  opens = wifiOpenCalls;
+  assert(change_mode(RF_MODE_AUTO, true));
+  assert(wifiOpenCalls == opens && audio::encoder::active);
+
+  // Reproduce the log's AUTO -> LR allocation failure: immediately recover BLE, without retrying AUTO forever.
+  failWifiOpen = true; start_old_audio(); opens = wifiOpenCalls;
+  assert(!change_mode(RF_MODE_WIFI_LR, true));
+  assert(wifiOpenCalls == opens + 1 && config::status.rf.mode == RF_MODE_BLE && bleIsOpen && !wifiIsOpen);
+  assert(!rfRecoveryPending && !config::status.audio.start && !audio::encoder::active && !audio::buffer::staleFrames);
+  assert(config::status.rf.ssid[0] == '\0' && config::status.rf.password[0] == '\0');
+  ble_service_advertising(); assert(controllerAdvertising);
+  clockMs += RF_STACK_RECOVERY_DELAY * 4; service_recovery(); assert(wifiOpenCalls == opens + 1);
+
+  // BLE -> WiFi allocation failure with a simultaneous transient BLE init error must retry BLE only.
+  initError = 8; opens = wifiOpenCalls;
+  assert(!change_mode(RF_MODE_WIFI, false));
+  assert(wifiOpenCalls == opens + 1 && !bleIsOpen && !wifiIsOpen && rfRecoveryPending);
+  assert(rfRecoveryMode == RF_MODE_BLE && config::status.rf.mode == RF_MODE_BLE);
+  initError = 0; clockMs += RF_STACK_RECOVERY_DELAY - 1;
+  service_recovery(); assert(!bleIsOpen && rfRecoveryPending);
+  ++clockMs; service_recovery(true); assert(!bleIsOpen && rfRecoveryPending);
+  service_recovery(); assert(bleIsOpen && !rfRecoveryPending && wifiOpenCalls == opens + 1);
+  ble_service_advertising(); assert(controllerAdvertising);
+
+  // Recovery from a missing AP still uses the same clean pairing path.
+  failWifiOpen = false;
+  assert(change_mode(RF_MODE_AUTO, false));
+  start_old_audio(); rf_return_to_pairing();
+  assert(config::status.rf.mode == RF_MODE_BLE && bleIsOpen && !wifiIsOpen && !audio::encoder::active);
+  assert(ble_close());
+}
 
 int main() {
   assert(ble_open());
@@ -167,5 +300,6 @@ int main() {
   wifiNetIF = &netif; wifi_close();
   assert(interfaceDestructions == 1 && !netif.driver && !netif.handlers && wifiNetIF == nullptr && !wifiIsOpen);
   wifi_close(); assert(interfaceDestructions == 1);
+  switching_regression();
   std::puts("PASS: repeated BLE connection/stack cycles and WiFi cleanup");
 }

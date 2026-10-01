@@ -1,15 +1,18 @@
 # 断连检测回归验证
 
-`switch_run.py` 提取生产 `rf.cpp` 的 BLE 初始化、GAP 回调、广播服务、关闭和
-WiFi 清理函数，覆盖主机提前同步、广播临时失败重试、30 次 GAP 重连和
-30 次完整协议栈开关、旧命令队列隔离、关闭/初始化失败、时钟溢出和默认
-WiFi 接口的驱动/回调释放。需要 Microsoft Visual Studio C++ Build Tools：
+`switch_run.py` 提取生产 `rf.cpp` 的 BLE 生命周期、RF/音频收包分支和恢复代码。
+验证切换前释放采集 DMA、清除旧音频、新链路控制恢复采集、相同模式命令不重启音频，
+以及 WiFi 内存不足后返回 BLE、BLE 临时初始化失败仅重试 BLE、关机期间不恢复协议栈。
+同时覆盖提前主机同步、广播失败重试、反复重连、CoC 服务注册和默认接口完整释放。
+需要 Microsoft Visual Studio C++ Build Tools：
 
 ```powershell
 & "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" test/rf_link/switch_run.py --output "$env:TEMP\wm_rf_switch_transmitter"
 ```
 
-主机回归不能验证空中协商、指示灯和堆栈余量，仍需持续推流时实机反复切换协议。
+可用 `--source <旧版rf.cpp> --expect-failure` 检查旧代码无法通过本次回归。
+主机硬件替身不能验证真实 DMA 分配、空中协商、指示灯和堆栈余量；仍需持续推流时
+实机反复切换协议，检查最高码率吞吐及初始化前的内部内存/DMA 诊断。
 
 `watchdog.cpp` 直接使用生产固件的 `rf_link_watch.h` 和 RF 常量，以编译期断言
 覆盖无音频心跳、首次建链/协议迁移宽限、持续失联回退、迟到包、不同设备/协议

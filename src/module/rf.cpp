@@ -14,6 +14,7 @@
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "lwip/err.h"
 #include "lwip/api.h"
 
@@ -644,6 +645,13 @@ static bool wifi_open(const char *ssid, const char *password, RFMode mode)
   }
 
   // 初始化 WiFi
+#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
+  LOGGER_INFO("WiFi init memory: internal=%u largest=%u dma=%u dma_largest=%u.",
+              static_cast<unsigned int>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+              static_cast<unsigned int>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+              static_cast<unsigned int>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+              static_cast<unsigned int>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
+#endif
   static wifi_init_config_t wifi_init_config = WIFI_INIT_CONFIG_DEFAULT();
   err = esp_wifi_init(&wifi_init_config);
   if (err != ESP_OK)
@@ -1426,12 +1434,9 @@ static void rf_schedule_stack_recovery(RFMode mode)
               static_cast<unsigned int>(mode), RF_STACK_RECOVERY_DELAY);
 }
 
-// 超时后回到上电状态。先停止采集并丢弃旧音频，避免下次配对播放断线前的片段。
-static void rf_return_to_pairing()
+// 建链超时或协议栈启动失败都回到共同的 BLE 配对状态。
+static void rf_start_pairing()
 {
-  const rf::LinkWatch watch = rf_receiver_watch_snapshot(true);
-  LOGGER_WARN("Receiver not reachable for %lums; returning to BLE pairing.",
-              static_cast<unsigned long>(millis() - watch.lastReceiveMs));
   audio::encoder::off();
   config::status.audio.start = false;
   audio::buffer::restart();
@@ -1449,6 +1454,14 @@ static void rf_return_to_pairing()
     LOGGER_ERROR("BLE pairing restart failed; retrying local stack recovery.");
     rf_schedule_stack_recovery(RF_MODE_BLE);
   }
+}
+
+static void rf_return_to_pairing()
+{
+  const rf::LinkWatch watch = rf_receiver_watch_snapshot(true);
+  LOGGER_WARN("Receiver not reachable for %lums; returning to BLE pairing.",
+              static_cast<unsigned long>(millis() - watch.lastReceiveMs));
+  rf_start_pairing();
 }
 
 // 解析数据包
@@ -1564,28 +1577,27 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
       {
         return false;
       }
+      // 旧链路结束后释放 I2S DMA，再分配新协议栈；新链路的音频控制会重新启动采集。
+      // 不携带旧缓冲跨协议发送，也不让初始化失败后继续采集无人接收的音频。
+      audio::encoder::off();
+      config::status.audio.start = false;
+      audio::buffer::restart();
       // 再开启新的射频模式
       if (!rf_open_mode(src->mode))
       {
-        // 新模式启动失败(如WiFi连接不上):回退旧模式,保证设备始终保有可用射频
-        LOGGER_WARN("RF open mode %u failed, rolling back to mode %u.",
-                    static_cast<unsigned int>(src->mode), static_cast<unsigned int>(oldMode));
-        if (!rf_open_mode(oldMode))
-        {
-          // 回退也失败时保留主系统和诊断现场，由RF任务定时局部重建协议栈。
-          LOGGER_ERROR("RF rollback failed; keeping system alive for local recovery.");
-          rf_schedule_stack_recovery(oldMode);
-        }
-        led::setRadioState(oldMode, oldMode == RF_MODE_BLE ? led::LinkPhase::WAITING
-                                                            : led::LinkPhase::CONNECTING);
+        // WiFi 初始化失败时其链路计时已被清除，不能无限重试同一个 WiFi 栈。
+        // 接收器也会恢复 BLE；本端立即回到配对，仅 BLE 初始化失败才定时重建。
+        LOGGER_WARN("RF open mode %u failed; returning to BLE pairing.",
+                    static_cast<unsigned int>(src->mode));
+        rf_start_pairing();
         return false;
       }
       config::status.rf.mode = src->mode;
       rfRecoveryPending = false;
       wifiPeerRecoveryRequested = false;
       codecInfoPending = true;
-      // BLE与WiFi LR固定48000Hz/16bit/单声道，切换后立即收敛本地格式，
-      // 否则在收到接收端下一条音频配置前,编码器仍会按旧格式(如WIFI时代的192kHz)推送
+      // BLE 与 WiFi LR 固定 48000Hz/16bit/单声道；先收敛本地状态，
+      // 采集在收到新链路的音频控制后按有效格式启动。
       if (rf_mode_locks_audio(src->mode) &&
           (config::status.audio.channel != AUDIO_CHANNEL_SINGLE ||
            config::status.audio.rate != AUDIO_RATE_48000 ||
@@ -1596,16 +1608,6 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
         config::status.audio.channel = AUDIO_CHANNEL_SINGLE;
         config::status.audio.rate = AUDIO_RATE_48000;
         config::status.audio.bit = AUDIO_BIT_16;
-        if (audio::encoder::isOn())
-        {
-          audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
-                             config::status.audio.bit, config::status.audio.codec,
-                             config::status.audio.mode,
-                             config::status.audio.gain,
-                             config::status.audio.lowLatency, config::status.audio.dre,
-                             config::status.opus);
-          codecInfoPending = true;
-        }
       }
     }
     // 旧链路上的切换命令不能当作新链路的首次回执，保留建链宽限。
