@@ -37,6 +37,14 @@
 
 长按开机为绿色渐亮、绿色双闪；开机确认双闪由灯光任务播放，RF 会同时启动，建链开始时确认灯效会提前结束。长按关机为红色渐亮、红色双闪。电量低于 20% 时红灯常亮，低于 5% 时红灯呼吸，电量过低时自动关机。长按关机提示优先于低电量提示，低电量提示优先于连接灯效；低电量解除后恢复当前模式与链路状态的灯效。
 
+### 固件兼容性与传输限制
+
+两端使用紧凑音频传输协议时，需要同时升级接收器和发射器，建议先更新接收器。新发射器发送的新包不能交给未支持该协议的旧接收器；支持该协议的接收器仍兼容旧发射器音频包。
+
+192 kHz / 32 bit 是采集上限，实际可用的采样率、位深、声道数和编码组合还受当前射频模式的带宽策略限制。音频按 5 ms 帧发送，帧内分片不会额外等待攒包；小于单包预算的编码帧立即发送。
+
+实际 BLE 协商、持续无线吞吐、空中重传、WiFi/BLE 切换与重连，以及高负载下的任务栈余量仍需组装硬件验证。主机回归和固件构建通过不能替代这些检查。
+
 ---
 
 ## 目录结构
@@ -49,13 +57,15 @@
   - [partition.csv](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/config/partition.csv) --> 分区表配置
 - [include](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/include) --> 头文件目录
 - [src](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/src) --> 源代码目录
-- [test](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/test) --> 测试文件目录 (无)
+- [test](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/test) --> 主机回归测试与运行说明
 - [lib](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/lib) --> 库文件目录 (无)
 - [.gitignore](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/.gitignore) --> Git 忽略文件
 - [CMakeLists.txt](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/CMakeLists.txt) --> CMake 配置文件 (不需要动)
 - [platformio.ini](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/platformio.ini) --> PlatformIO 配置文件 (框架, 依赖库, 编译标志)
 - [LICENSE](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/LICENSE) --> 使用协议
 - [README.md](https://github.com/mcdudu233/Wireless_Microphone/blob/main/Transmitter/README.md) --> 介绍
+
+项目技术文档统一位于完整 `code/` 工作区的 `docs/`，不在本项目内创建 `docs/` 文件夹。共享索引见 [docs/README.md](../docs/README.md)，两端共用的音频协议见 [audio_transport.md](../docs/firmware/audio_transport.md)。这些共享文档位于本独立 Git 仓库之外，需要完整工作区才能访问；必要的使用信息已在本 README 中说明。
 
 ---
 

@@ -10,7 +10,6 @@ For example, see the structure of the following example libraries `Foo` and `Bar
 |--lib
 |  |
 |  |--Bar
-|  |  |--docs
 |  |  |--examples
 |  |  |--src
 |  |     |- Bar.c
@@ -21,7 +20,7 @@ For example, see the structure of the following example libraries `Foo` and `Bar
 |  |  |- Foo.c
 |  |  |- Foo.h
 |  |
-|  |- README --> THIS FILE
+|  |- README.md --> THIS FILE
 |
 |- platformio.ini
 |--src

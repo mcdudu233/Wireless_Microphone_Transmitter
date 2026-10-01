@@ -13,4 +13,4 @@ Windows 默认使用 `cl`，自动选择已安装、带 C++ 标准库头文件�
 
 两端测试还从各自 `rf.cpp` 原样提取 BLE SDU 接收分支，用严格 mbuf/队列假实现检查整链复制、整链释放、496/512/513 字节边界、坏链、队列满及继续准备下一次接收。接收器另验证 IPv4 最大 MTU、IHL 选项、协议类型、长度错误和超长数据报。
 
-还应分别运行 `test/rf_link/run.py` 和 PlatformIO `debug` 构建。主机测试不覆盖真实控制器的 BLE 协商、空中重传、持续无线吞吐、任务栈余量或屏幕显示；实机待验证项目记录在 `docs/audio_transport.md`。
+还应分别运行 `test/rf_link/run.py` 和 PlatformIO `debug` 构建。主机测试不覆盖真实控制器的 BLE 协商、空中重传、持续无线吞吐、任务栈余量或屏幕显示；实机待验证项目见完整 `code/` 工作区中的共享 [音频传输协议](../../../docs/firmware/audio_transport.md)。
