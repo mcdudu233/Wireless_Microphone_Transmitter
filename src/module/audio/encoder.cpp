@@ -4,6 +4,7 @@
 #include "module/audio/encoder.h"
 #include "module/audio/buffer.h"
 #include "module/audio/meter.h"
+#include "module/audio/gain.h"
 
 #include <atomic>
 #include "cctype"
@@ -475,11 +476,6 @@ static void getPcmPeaks(const uint8_t *pcm, size_t size, AudioBit bit, AudioChan
     peak_r = peak_l;
 }
 
-static float dBFromV(float v)
-{
-  return 20.0f * log10f(v);
-}
-
 // 线性增益(正增益=放大,负增益=衰减,0dB直接旁路)。
 // 取代esp_ae_alc:该库对正增益执行峰值跟踪AGC,且输入低于约-70dBFS时
 // 无论增益设多少都会被内置噪声门压成静音(麦克风原始电平约-72dBFS恰在门限之下),
@@ -530,15 +526,8 @@ static void audioHandle(void *arg)
   size_t sample_num;
   uint8_t *data;
   // 自动增益
-  int32_t *auto_data;
-  float auto_gain = 0;
-  float auto_gain_target = 0;
-  float auto_gain_peak = 0;
-  int8_t cached_target = INT8_MIN;
-  int8_t cached_peak = INT8_MIN;
-  int32_t auto_peak = 0;
-  uint32_t auto_avg = 0;
-  int8_t last_auto_gain = INT8_MIN;
+  audio::gain::State gain_state;
+  float applied_gain = 0;
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   uint32_t level_log_time = millis();
   RawPcmStats raw_stats = {};
@@ -564,8 +553,7 @@ static void audioHandle(void *arg)
     if (!powerOn)
     {
       // 下次启动自动增益时从确定状态重新开始，避免沿用上一次ALC实例的缓存值。
-      auto_gain = 0;
-      last_auto_gain = INT8_MIN;
+      gain_state = {};
       encoderTaskGive();
       vTaskDelay(pdMS_TO_TICKS(TASK_AUDIO_ENCODER_PERIOD));
       continue;
@@ -611,125 +599,12 @@ static void audioHandle(void *arg)
         bool in_data1 = true;
         bool frame_valid = true;
         const DeveloperSettings tuning = config::developer_snapshot();
-        if (cached_target != tuning.agcTarget || cached_peak != tuning.agcPeak)
-        {
-          cached_target = tuning.agcTarget;
-          cached_peak = tuning.agcPeak;
-          auto_gain_target = pow10f(tuning.agcTarget / 20.0f);
-          auto_gain_peak = pow10f(tuning.agcPeak / 20.0f);
-        }
-        // 增益:先应用当前增益(自动模式用平滑中的auto_gain,其余用i2s_gain),
-        // 再按输入电平更新下一帧增益。自实现线性增益,详见applyGain()注释。
-        {
-          applyGain(i2s_data1, i2s_data2, sample_num,
-                    i2s_mode == AUDIO_MODE_AUTO ? auto_gain : static_cast<float>(i2s_gain));
-          in_data1 = false;
-          switch (i2s_mode)
-            {
-            // 自动增益
-            case AUDIO_MODE_AUTO:
-            {
-              auto_data = (int32_t *)i2s_data1;
-              // 计算峰值和平均幅度 (64位累加防溢出, int64取绝对值避免INT32_MIN取负溢出)
-              int64_t peak = 0;
-              uint64_t magnitude_sum = 0;
-              for (uint16_t i = 0; i < sample_num; i++)
-              {
-                int64_t left = auto_data[i * 2];
-                int64_t right = auto_data[i * 2 + 1];
-                left = (left < 0) ? -left : left;
-                right = (right < 0) ? -right : right;
-                if (left > peak)
-                  peak = left;
-                if (right > peak)
-                  peak = right;
-                magnitude_sum += (uint64_t)left + (uint64_t)right;
-              }
-              auto_peak = (peak > INT32_MAX) ? INT32_MAX : (int32_t)peak;
-              auto_avg = (uint32_t)(magnitude_sum / ((uint64_t)sample_num * 2));
-
-              // 噪声门限: 电平过低时保持当前增益, 避免把底噪放大数十dB形成持续电流声
-              const int32_t gate_level = (int32_t)(INT32_MAX * pow10f(tuning.noiseGate / 20.0f));
-              if (auto_peak > gate_level && auto_avg > 0)
-              {
-                // 根据平均电平计算目标增益
-                float target_gain = dBFromV(auto_gain_target / (auto_avg * 1.0f / INT32_MAX));
-                float peak_gain = dBFromV(auto_gain_peak / (auto_peak * 1.0f / INT32_MAX));
-                // 取两者中较小的增益
-                float new_gain = (target_gain < peak_gain) ? target_gain : peak_gain;
-
-                // 限制增益范围
-                if (new_gain > tuning.agcMax)
-                {
-                  new_gain = tuning.agcMax;
-                }
-                if (new_gain < tuning.agcMin)
-                {
-                  new_gain = tuning.agcMin;
-                }
-
-                // 平滑调整增益
-                float gain_diff = new_gain - auto_gain;
-                float adjustment_rate = (gain_diff > 0) ? (tuning.gainRisePermille / 1000.0f) : (tuning.gainFallPermille / 1000.0f);
-                auto_gain = auto_gain + adjustment_rate * gain_diff;
-
-                const int8_t requested_auto_gain = static_cast<int8_t>(auto_gain);
-                if (requested_auto_gain != last_auto_gain)
-                {
-                  // 增益已由上方applyGain按auto_gain直接应用
-                  last_auto_gain = requested_auto_gain;
-                  encoderGain = requested_auto_gain;
-                }
-              }
-              break;
-            }
-            // 峰值减少增益:输入峰值叠加当前增益将超过输出上限时下调增益(只降不升),
-            // 初始增益为接收端下发的配置值,下调量经状态包回报给接收端
-            case AUDIO_MODE_PEEK:
-            {
-              auto_data = (int32_t *)i2s_data1;
-              int64_t peak = 0;
-              for (uint16_t i = 0; i < sample_num; i++)
-              {
-                int64_t left = auto_data[i * 2];
-                int64_t right = auto_data[i * 2 + 1];
-                left = (left < 0) ? -left : left;
-                right = (right < 0) ? -right : right;
-                if (left > peak)
-                  peak = left;
-                if (right > peak)
-                  peak = right;
-              }
-              if (peak > 0)
-              {
-                const int32_t peak_i32 = (peak > INT32_MAX) ? INT32_MAX : (int32_t)peak;
-                // 输出峰值 = 输入峰值 + 当前增益,超过上限时按需下调
-                const float allowed = tuning.peakCeiling - dBFromV(peak_i32 * 1.0f / INT32_MAX);
-                if (allowed < i2s_gain)
-                {
-                  AudioGain new_gain = (AudioGain)allowed;
-                  if (new_gain < tuning.agcMin)
-                  {
-                    new_gain = tuning.agcMin;
-                  }
-                  if (new_gain != i2s_gain)
-                  {
-                    // 增益已由上方applyGain按i2s_gain直接应用
-                    i2s_gain = new_gain;
-                    encoderGain = new_gain;
-                  }
-                }
-              }
-              break;
-            }
-            // 手动增益
-            case AUDIO_MODE_MANUAL:
-            {
-              // 固定增益已由上方applyGain按i2s_gain应用。
-              break;
-            }
-            }
-        }
+        // 先扫描原始 PCM，为当前帧选定安全增益，再放大；防止强音起始帧先削顶。
+        applied_gain = audio::gain::select(i2s_data1, sample_num * AUDIO_ENCODER_CHANNEL,
+                                          i2s_mode, i2s_gain, gain_state, tuning);
+        encoderGain = static_cast<AudioGain>(std::floor(applied_gain));
+        applyGain(i2s_data1, i2s_data2, sample_num, applied_gain);
+        in_data1 = false;
         // 声道转换
         if (frame_valid && ch_cvt_handle != NULL)
         {
@@ -849,7 +724,7 @@ static void audioHandle(void *arg)
       const int32_t right_dc = raw_stats.sample_pairs > 0 ? raw_stats.right_sum / raw_stats.sample_pairs : 0;
       const uint32_t raw_samples = raw_stats.sample_pairs * AUDIO_ENCODER_CHANNEL;
       const uint32_t zero_permille = raw_samples > 0 ? raw_stats.zero_samples * 1000U / raw_samples : 0;
-      const int32_t auto_gain_tenths = static_cast<int32_t>(auto_gain * 10.0f);
+      const int32_t auto_gain_tenths = static_cast<int32_t>(applied_gain * 10.0f);
       EncoderDebugSnapshot snapshot = {};
       snapshot.ready = true;
       snapshot.on = powerOn;

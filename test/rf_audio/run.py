@@ -36,6 +36,17 @@ def build(repo, out, compiler):
     here = repo / 'test/rf_audio'
     exe = out / 'transport.exe'
     rf_source = (repo / 'src/module/rf.cpp').read_text(encoding='utf-8')
+    encoder_source = (repo / 'src/module/audio/encoder.cpp').read_text(encoding='utf-8')
+    functions = []
+    for name in ('readPcmSample', 'getPcmPeaks', 'applyGain'):
+        start = encoder_source.rfind('static ', 0, encoder_source.index(name + '(') + 1)
+        opening = encoder_source.index('{', start)
+        depth, closing = 1, opening + 1
+        while depth:
+            depth += (encoder_source[closing] == '{') - (encoder_source[closing] == '}')
+            closing += 1
+        functions.append(encoder_source[start:closing])
+    (out / 'encoder_gain_functions.h').write_text('\n'.join(functions), encoding='utf-8')
     start = rf_source.index('case BLE_L2CAP_EVENT_COC_DATA_RECEIVED:')
     opening = rf_source.index('{', start)
     depth, closing = 1, opening + 1

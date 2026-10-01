@@ -9,6 +9,7 @@
 namespace config { StatusValue status; ConfigValue config; }
 using Bytes = std::vector<uint8_t>;
 using Packets = std::vector<Bytes>;
+#include "gain_test.h"
 
 static Bytes payload(uint16_t size) {
   Bytes bytes(size);
@@ -85,6 +86,7 @@ static void fixture(std::ofstream &file, AudioRate rate, AudioBit bits, AudioCha
   }
 }
 int main(int argc, char **argv) {
+  gain_and_meter();
   assert(argc == 2);
   audio::buffer::setup();
   ble_test::run();
