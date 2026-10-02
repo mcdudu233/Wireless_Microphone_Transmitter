@@ -1577,11 +1577,6 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
       {
         return false;
       }
-      // 旧链路结束后释放 I2S DMA，再分配新协议栈；新链路的音频控制会重新启动采集。
-      // 不携带旧缓冲跨协议发送，也不让初始化失败后继续采集无人接收的音频。
-      audio::encoder::off();
-      config::status.audio.start = false;
-      audio::buffer::restart();
       // 再开启新的射频模式
       if (!rf_open_mode(src->mode))
       {
@@ -1596,8 +1591,8 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
       rfRecoveryPending = false;
       wifiPeerRecoveryRequested = false;
       codecInfoPending = true;
-      // BLE 与 WiFi LR 固定 48000Hz/16bit/单声道；先收敛本地状态，
-      // 采集在收到新链路的音频控制后按有效格式启动。
+      // BLE 与 WiFi LR 固定 48000Hz/16bit/单声道，切换后立即更新采集格式，
+      // 避免接收器下次音频控制到达前继续推送旧的高码率格式。
       if (rf_mode_locks_audio(src->mode) &&
           (config::status.audio.channel != AUDIO_CHANNEL_SINGLE ||
            config::status.audio.rate != AUDIO_RATE_48000 ||
@@ -1608,6 +1603,16 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
         config::status.audio.channel = AUDIO_CHANNEL_SINGLE;
         config::status.audio.rate = AUDIO_RATE_48000;
         config::status.audio.bit = AUDIO_BIT_16;
+        if (audio::encoder::isOn())
+        {
+          audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
+                             config::status.audio.bit, config::status.audio.codec,
+                             config::status.audio.mode,
+                             config::status.audio.gain,
+                             config::status.audio.lowLatency, config::status.audio.dre,
+                             config::status.opus);
+          codecInfoPending = true;
+        }
       }
     }
     // 旧链路上的切换命令不能当作新链路的首次回执，保留建链宽限。

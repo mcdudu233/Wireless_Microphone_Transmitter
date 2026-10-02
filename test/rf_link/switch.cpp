@@ -145,10 +145,13 @@ static void esp_netif_destroy_default_wifi(Netif *iface) {
 }
 static unsigned wifiOpenCalls;
 static bool failWifiOpen;
+static bool wifiOpenAudioActive;
+static unsigned wifiOpenBufferedFrames;
 static void rf_receiver_watch_start(bool);
 static bool wifi_open(const char *ssid, const char *password, RFMode mode) {
   assert(rf_mode_uses_wifi(mode) && !bleIsOpen && !wifiIsOpen);
-  assert(!audio::encoder::active && !config::status.audio.start && !audio::buffer::staleFrames);
+  wifiOpenAudioActive = audio::encoder::active && config::status.audio.start;
+  wifiOpenBufferedFrames = audio::buffer::staleFrames;
   assert(std::strcmp(ssid, "MicRx") == 0 && std::strcmp(password, "test password") == 0);
   ++wifiOpenCalls;
   // Model esp_wifi_init returning ESP_ERR_NO_MEM after its partial allocations are cleaned up.
@@ -194,31 +197,37 @@ static void start_old_audio() {
   config::status.audio.rate = AUDIO_RATE_192000;
   config::status.audio.bit = AUDIO_BIT_32;
   config::status.audio.channel = AUDIO_CHANNEL_STEREO;
+  audio::encoder::captureRate = AUDIO_RATE_192000;
   audio::buffer::staleFrames = 8;
 }
 static void switching_regression() {
   assert(ble_open());
   for (unsigned n = 0; n < 30; ++n) {
     start_old_audio();
+    const unsigned stops = audio::encoder::stops, starts = audio::encoder::starts;
+    const unsigned restarts = audio::buffer::restarts;
     assert(change_mode(RF_MODE_AUTO, false));
     assert(config::status.rf.mode == RF_MODE_AUTO && !bleIsOpen && wifiIsOpen);
-    assert(!config::status.audio.start && !audio::encoder::active && !audio::buffer::staleFrames);
-    assert(resume_audio(true) && audio::encoder::active && config::status.audio.start);
+    assert(wifiOpenAudioActive && wifiOpenBufferedFrames == 8);
+    assert(config::status.audio.start && audio::encoder::active && audio::buffer::staleFrames == 8);
+    assert(audio::encoder::stops == stops && audio::encoder::starts == starts && audio::buffer::restarts == restarts);
     assert(change_mode(RF_MODE_WIFI_LR, true));
-    assert(!audio::encoder::active && !config::status.audio.start);
+    assert(wifiOpenAudioActive && audio::encoder::active && config::status.audio.start);
     assert(config::status.audio.rate == AUDIO_RATE_48000 && config::status.audio.bit == AUDIO_BIT_16 &&
            config::status.audio.channel == AUDIO_CHANNEL_SINGLE);
-    assert(resume_audio(true) && audio::encoder::captureRate == AUDIO_RATE_48000);
+    assert(audio::encoder::captureRate == AUDIO_RATE_48000 && audio::encoder::starts == starts + 1);
+    assert(audio::encoder::stops == stops);
     assert(change_mode(RF_MODE_BLE, true));
     assert(config::status.rf.mode == RF_MODE_BLE && bleIsOpen && !wifiIsOpen);
-    assert(!audio::encoder::active && !config::status.audio.start);
-    assert(resume_audio(false));
+    assert(audio::encoder::active && config::status.audio.start && audio::encoder::stops == stops);
+    assert(audio::encoder::starts == starts + 1 && audio::buffer::restarts == restarts);
   }
   // Same-mode retries must keep a valid audio stream and avoid rebuilding the driver.
   unsigned starts = audio::encoder::starts, stops = audio::encoder::stops, opens = wifiOpenCalls;
   assert(change_mode(RF_MODE_BLE, false));
   assert(audio::encoder::active && starts == audio::encoder::starts && stops == audio::encoder::stops);
   assert(change_mode(RF_MODE_AUTO, false));
+  assert(audio::encoder::active && config::status.audio.start);
   assert(resume_audio(true));
   opens = wifiOpenCalls;
   assert(change_mode(RF_MODE_AUTO, true));

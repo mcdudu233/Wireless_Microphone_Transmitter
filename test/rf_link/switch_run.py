@@ -89,7 +89,7 @@ def main():
         print('PASS: old production code fails the new switching regression')
     else:
         result.check_returncode()
-        print('PASS: production handover DMA release, fresh audio control, WiFi allocation failure, BLE recovery, sync/advertising and default WiFi teardown')
+        print('PASS: production handover keeps capture active, fixed-mode audio format, WiFi allocation failure, BLE recovery, sync/advertising and default WiFi teardown')
 
 
 if __name__ == '__main__':
