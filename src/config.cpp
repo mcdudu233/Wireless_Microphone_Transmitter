@@ -72,6 +72,18 @@ void config::setup()
       prefs.putUShort(CONFIG_VERSION_NAME, CONFIG_VERSION_VALUE);
       prefs.putBytes(CONFIG_DATA_NAME, &config, sizeof(ConfigValue));
     }
+    else if (stored_version == 0x0202)
+    {
+      // V2.3 与 V2.2 配置布局一致，保留电池校准与开发者参数。
+      ConfigValue old_config{};
+      if (prefs.getBytesLength(CONFIG_DATA_NAME) == sizeof(old_config) &&
+          prefs.getBytes(CONFIG_DATA_NAME, &old_config, sizeof(old_config)) == sizeof(old_config))
+      {
+        config = old_config;
+      }
+      prefs.putUShort(CONFIG_VERSION_NAME, CONFIG_VERSION_VALUE);
+      prefs.putBytes(CONFIG_DATA_NAME, &config, sizeof(ConfigValue));
+    }
     else if (stored_version != CONFIG_VERSION_VALUE)
     {
       // 版本不一致重置配置

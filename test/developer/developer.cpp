@@ -27,6 +27,23 @@ static void send(const DeveloperSettings &settings,bool wifi) {
   assert(hash==developer_fingerprint(settings) && developer_settings_equal(config::developer_snapshot(),settings));
 }
 int main() {
+  static_assert(CONFIG_VERSION_VALUE==0x0203 && CONFIG_VERSION_BCD==0x0203,"V2.3 firmware/USB version mismatch");
+  for(uint16_t version:{uint16_t(0x0202),uint16_t(CONFIG_VERSION_VALUE)}) {
+    prefs.clear();config::config=config::ConfigValue{};
+    config::ConfigValue old{};old.battery.isCorrected=true;old.battery.bias=-0.123f;
+    old.developer.enabled=true;old.developer.agcTarget=-24;old.developer.sleepMinutes=0;
+    old.developer.ledBrightness=100;old.developer.wifiChannel=11;old.developer.diagnostics=false;
+    prefs.putUShort(CONFIG_VERSION_NAME,version);prefs.putUShort("preserved_key",23);
+    prefs.putBytes(CONFIG_DATA_NAME,&old,sizeof(old));
+    for(unsigned boot=0;boot<2;++boot) {
+      config::config=config::ConfigValue{};config::setup();
+      assert(config::config.battery.isCorrected && config::config.battery.bias==old.battery.bias);
+      assert(developer_settings_equal(config::config.developer,old.developer) &&
+             developer_settings_equal(config::developer_snapshot(),old.developer));
+      assert(prefs.getUShort(CONFIG_VERSION_NAME)==CONFIG_VERSION_VALUE &&
+             prefs.getBytesLength(CONFIG_DATA_NAME)==sizeof(old) && prefs.getUShort("preserved_key")==23);
+    }
+  }
   for(uint16_t version:{uint16_t(0x0100),uint16_t(0x0200),uint16_t(0x0201)}) {
     prefs.clear();config::config=config::ConfigValue{};
     ConfigValueV0201 old{};old.battery.isCorrected=true;old.battery.bias=-0.123f;
