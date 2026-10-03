@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <fstream>
 #include <vector>
+#include <atomic>
+#include <thread>
 #include "ble_receive_test.h"
 
 namespace config { StatusValue status; ConfigValue config; }
@@ -68,6 +70,80 @@ static void verify(const Packets &packets, const Bytes &source, uint16_t pcm, Au
 template<class T> static void write(std::ofstream &file, T value) {
   for (size_t i = 0; i < sizeof(T); ++i) file.put(static_cast<char>((value >> (i * 8)) & 255));
 }
+static Packets one_frame(bool wifi) {
+  if (wifi) return take(true);
+  Packets packets;
+  CompactAudioPacket packet = {};
+  while (audio::buffer::getBLEPacket(packet)) {
+    const uint8_t part = packet.part_codec & rf::audio_packet::PART_MASK;
+    const uint16_t size = rf::audio_packet::packet_size(packet.frame_size, part, rf::audio_packet::BLE_PAYLOAD_CAPACITY);
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&packet);
+    packets.emplace_back(bytes, bytes + size);
+    audio::buffer::confirmBLEPacketSent();
+    if (part + 1 == rf::audio_packet::part_count(packet.frame_size, rf::audio_packet::BLE_PAYLOAD_CAPACITY)) break;
+  }
+  return packets;
+}
+static void overwrite_during_allocation() {
+  fake::allocation_hook = nullptr;
+  for (unsigned i = 0; i < 120; ++i) publish(Bytes(7680, 0xab), 7680, AUDIO_CODEC_NONE);
+}
+static void publication_regressions() {
+  // Full ring: producer begins frame 101 while frame 1 is still readable history.
+  for (bool wifi : {false, true}) {
+    audio::buffer::restart(); publish(Bytes(1920, 0), 1920, AUDIO_CODEC_NONE); one_frame(wifi);
+    for (unsigned i = 1; i <= 100; ++i) publish(Bytes(1920, static_cast<uint8_t>(i)), 1920, AUDIO_CODEC_NONE);
+    auto *writing = audio::buffer::getWritePointer(1920, 1920, AUDIO_CODEC_NONE, 67, 87);
+    assert(writing); std::memset(writing, 0xa5, 16);
+    assert(audio::buffer::getNumber() == 100);
+    verify(one_frame(wifi), Bytes(1920, 1), 1920, AUDIO_CODEC_NONE, wifi, 1);
+    std::memset(writing, 101, 1920); audio::buffer::commitWrite();
+    verify(one_frame(wifi), Bytes(1920, 2), 1920, AUDIO_CODEC_NONE, wifi, 2);
+  }
+  // Overwrite every history slot between WiFi fragment allocations.
+  audio::buffer::restart(); publish(Bytes(7680, 33), 7680, AUDIO_CODEC_NONE);
+  fake::allocation_hook = overwrite_during_allocation;
+  verify(one_frame(true), Bytes(7680, 33), 7680, AUDIO_CODEC_NONE, true, 0);
+  verify(one_frame(true), Bytes(7680, 0xab), 7680, AUDIO_CODEC_NONE, true, 120);
+  // Failed WiFi allocation must retry the same complete snapshot after ring overwrite.
+  audio::buffer::restart(); publish(Bytes(7680, 41), 7680, AUDIO_CODEC_NONE);
+  fake::allocation_call = 0; fake::fail_at = 4; assert(one_frame(true).empty());
+  fake::fail_at = 0; overwrite_during_allocation();
+  verify(one_frame(true), Bytes(7680, 41), 7680, AUDIO_CODEC_NONE, true, 0);
+  // Restart invalidates a producer write already in progress, without touching its storage.
+  audio::buffer::restart();
+  auto *writing = audio::buffer::getWritePointer(480, 480, AUDIO_CODEC_NONE, 67, 87);
+  std::memset(writing, 3, 16); audio::buffer::restart();
+  std::memset(writing + 16, 4, 464); audio::buffer::commitWrite();
+  assert(one_frame(true).empty() && one_frame(false).empty());
+  publish(Bytes(480, 5), 480, AUDIO_CODEC_NONE);
+  verify(one_frame(true), Bytes(480, 5), 480, AUDIO_CODEC_NONE, true, 0);
+  // Real host threads exercise publication/read locks with partially copied maximum frames.
+  for (bool wifi : {false, true}) {
+    audio::buffer::restart();
+    std::atomic<bool> finished{false};
+    std::thread producer([&] {
+      for (uint32_t n = 0; n < 2000; ++n) {
+        auto *destination = audio::buffer::getWritePointer(12288, 7680, AUDIO_CODEC_ALAC, 67, 87);
+        std::memset(destination, static_cast<uint8_t>(n), 6144);
+        std::this_thread::yield();
+        std::memset(destination + 6144, static_cast<uint8_t>(n), 6144);
+        audio::buffer::commitWrite();
+      }
+      finished = true;
+    });
+    unsigned received = 0;
+    while (true) {
+      auto frame = one_frame(wifi);
+      if (frame.empty()) { if (finished) break; std::this_thread::yield(); continue; }
+      rf::audio_packet::Fragment first;
+      assert(rf::audio_packet::decode(frame[0].data(), frame[0].size(), wifi, first));
+      verify(frame, Bytes(12288, static_cast<uint8_t>(first.number)), 7680, AUDIO_CODEC_ALAC, wifi, first.number);
+      ++received;
+    }
+    producer.join(); assert(received > 0);
+  }
+}
 static void fixture(std::ofstream &file, AudioRate rate, AudioBit bits, AudioChannel channels,
                      AudioCodec codec, uint16_t size, bool wifi) {
   audio::buffer::restart();
@@ -89,6 +165,8 @@ int main(int argc, char **argv) {
   gain_and_meter();
   assert(argc == 2);
   audio::buffer::setup();
+  publication_regressions();
+  audio::buffer::restart();
   ble_test::run();
   assert(!audio::buffer::getWritePointer(0, 480, AUDIO_CODEC_NONE, 0, 0));
   assert(!audio::buffer::getWritePointer(12289, 480, AUDIO_CODEC_ALAC, 0, 0));
@@ -128,12 +206,14 @@ int main(int argc, char **argv) {
     publish(source, 960, AUDIO_CODEC_NONE);
     verify(take(wifi), source, 960, AUDIO_CODEC_NONE, wifi, 1);
   }
-  // History overwrite while a BLE frame is partly sent must restart at part 0.
+  // BLE owns a complete snapshot until every fragment is confirmed, even after overwrite.
   audio::buffer::restart(); publish(payload(1920), 1920, AUDIO_CODEC_NONE);
-  assert(audio::buffer::getBLEPacket(ble)); audio::buffer::confirmBLEPacketSent();
-  for (unsigned i = 0; i < 101; ++i) publish(payload(1920), 1920, AUDIO_CODEC_NONE);
-  assert(!audio::buffer::getBLEPacket(ble));
-  verify(take(false), payload(1920), 1920, AUDIO_CODEC_NONE, false, 101);
+  assert(audio::buffer::getBLEPacket(ble));
+  for (unsigned i = 0; i < 101; ++i) publish(Bytes(1920, 99), 1920, AUDIO_CODEC_NONE);
+  CompactAudioPacket retry = {}; assert(audio::buffer::getBLEPacket(retry));
+  assert(std::memcmp(&ble, &retry, 496) == 0);
+  verify(one_frame(false), payload(1920), 1920, AUDIO_CODEC_NONE, false, 0);
+  verify(one_frame(false), Bytes(1920, 99), 1920, AUDIO_CODEC_NONE, false, 101);
   audio::buffer::restart(); publish(payload(480), 480, AUDIO_CODEC_NONE); take(true);
   for (unsigned i = 0; i < 101; ++i) publish(payload(480), 480, AUDIO_CODEC_NONE);
   verify(take(true), payload(480), 480, AUDIO_CODEC_NONE, true, 101);

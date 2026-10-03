@@ -1,11 +1,35 @@
 #include "logger.h"
 #include "module/audio/buffer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include <cstddef>
 
 // 循环缓冲区
 static AudioData *data;
 static uint8_t data_pointer;
 static uint32_t data_number;
 static bool data_present = false; // 已有已提交帧(区分空缓冲与序号自然回绕到0)
+static uint8_t data_count = 0;
+static AudioData *write_frame, *wifi_frame, *ble_frame;
+static bool write_pending = false;
+static bool wifi_frame_pending = false;
+static SemaphoreHandle_t publication_mutex, sender_mutex;
+
+// 顺序固定为发送状态锁 -> 发布锁；生产者只使用发布锁。
+class BufferLock
+{
+  SemaphoreHandle_t mutex;
+public:
+  BufferLock(const BufferLock &) = delete;
+  BufferLock &operator=(const BufferLock &) = delete;
+  explicit BufferLock(SemaphoreHandle_t value) : mutex(value)
+  {
+    if (mutex == nullptr || xSemaphoreTake(mutex, portMAX_DELAY) != pdTRUE)
+      mutex = nullptr;
+  }
+  ~BufferLock() { if (mutex != nullptr) xSemaphoreGive(mutex); }
+  explicit operator bool() const { return mutex != nullptr; }
+};
 
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 static AudioTxBufferDebugStats wifi_debug_stats = {};
@@ -14,26 +38,32 @@ static AudioTxBufferDebugStats wifi_debug_stats = {};
 uint8_t *audio::buffer::getWritePointer(uint32_t packet_size, uint16_t pcm_size, AudioCodec codec,
                                         uint8_t level_l, uint8_t level_r)
 {
-  if (packet_size == 0 || packet_size > AUDIO_TRANSPORT_MAX_DATA_SIZE)
+  BufferLock lock(publication_mutex);
+  if (!lock || data == nullptr || packet_size == 0 || packet_size > AUDIO_TRANSPORT_MAX_DATA_SIZE)
   {
     return nullptr;
   }
-  // 写入空闲槽位但暂不推进指针(此时包对读取端不可见),
-  // 配合commitWrite发布完整数据, 避免发送任务读到写了一半的包(撕裂包产生杂音)
-  AudioData *buffer = &data[data_pointer];
+  AudioData *buffer = write_frame;
   buffer->num = data_number;
   buffer->size = packet_size;
   buffer->pcm_size = pcm_size;
   buffer->codec = codec;
   buffer->level_l = level_l;
   buffer->level_r = level_r;
+  write_pending = true;
   return buffer->data;
 }
 
 void audio::buffer::commitWrite()
 {
+  BufferLock lock(publication_mutex);
+  if (!lock || !write_pending)
+    return;
+  memcpy(&data[data_pointer], write_frame, offsetof(AudioData, data) + write_frame->size);
+  write_pending = false;
   data_pointer = (data_pointer + 1) % AUDIO_BUFFER_MAX_BUFFER_SIZE;
   data_number++;
+  if (data_count < AUDIO_BUFFER_MAX_BUFFER_SIZE) data_count++;
   data_present = true;
 }
 
@@ -43,12 +73,12 @@ static AudioData *getAudioData(uint8_t last)
   return &data[(data_pointer + AUDIO_BUFFER_MAX_BUFFER_SIZE - 1 - last) % AUDIO_BUFFER_MAX_BUFFER_SIZE];
 }
 
-AudioData *audio::buffer::getAudioDataFront()
+static AudioData *getAudioDataFront()
 {
   return getAudioData(0);
 }
 
-AudioData *audio::buffer::getAudioDataFromNumber(uint32_t number)
+static AudioData *getAudioDataFromNumber(uint32_t number)
 {
   const uint32_t now = getAudioDataFront()->num;
   if ((int32_t)(number - now) > 0) // 目标序号在最新帧之后(回绕安全)
@@ -56,21 +86,44 @@ AudioData *audio::buffer::getAudioDataFromNumber(uint32_t number)
     return nullptr;
   }
   const uint32_t age = now - number;
-  if (age >= AUDIO_BUFFER_MAX_BUFFER_SIZE)
+  if (age >= data_count)
   {
     return nullptr;
   }
-  return getAudioData(static_cast<uint8_t>(age));
+  AudioData *frame = getAudioData(static_cast<uint8_t>(age));
+  return frame->num == number ? frame : nullptr;
 }
 
 uint8_t audio::buffer::getPointer()
 {
-  return data_pointer;
+  BufferLock lock(publication_mutex);
+  return lock ? data_pointer : 0;
 }
 
 uint32_t audio::buffer::getNumber()
 {
-  return getAudioDataFront()->num;
+  BufferLock lock(publication_mutex);
+  return lock && data_present ? getAudioDataFront()->num : 0;
+}
+
+// 发布锁内只复制已提交帧；分片、网络分配与重试使用发送端独立快照。
+static bool snapshotFrame(AudioData &snapshot, bool started, uint32_t last,
+                          uint32_t &backlog, uint32_t &skipped)
+{
+  BufferLock lock(publication_mutex);
+  if (!lock || !data_present) return false;
+  AudioData *newest = getAudioDataFront();
+  const int32_t pending = started ? static_cast<int32_t>(newest->num - last) : 1;
+  backlog = pending > 0 ? static_cast<uint32_t>(pending) : 0;
+  if (pending <= 0) return false;
+  AudioData *frame = started ? getAudioDataFromNumber(last + 1) : newest;
+  if (frame == nullptr)
+  {
+    skipped = backlog - 1;
+    frame = newest;
+  }
+  memcpy(&snapshot, frame, offsetof(AudioData, data) + frame->size);
+  return true;
 }
 
 static uint32_t wifiLastNumber = 0;
@@ -98,38 +151,24 @@ static void fillPacket(CompactAudioPacket &packet, const AudioData &audio, uint8
 
 uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
 {
-  if (!data_present || buffers == nullptr)
+  BufferLock sender_lock(sender_mutex);
+  if (!sender_lock || data == nullptr || buffers == nullptr)
   {
     return 0;
   }
 
-  AudioData *newest = getAudioDataFront();
-  AudioData *audio = newest;
-  const int32_t pending = wifiStarted ? static_cast<int32_t>(newest->num - wifiLastNumber) : 1;
-#if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
-  const uint32_t backlog = pending > 0 ? static_cast<uint32_t>(pending) : 0;
-  if (backlog > wifi_debug_stats.max_backlog)
+  uint32_t backlog = 0, skipped = 0;
+  if (!wifi_frame_pending)
   {
-    wifi_debug_stats.max_backlog = backlog;
-  }
-#endif
-  if (wifiStarted)
-  {
-    // RF每1ms轮询、音频每5ms产出一帧；pending<=0只是正常等待，不是缓冲覆盖。
-    if (pending <= 0)
-    {
+    if (!snapshotFrame(*wifi_frame, wifiStarted, wifiLastNumber, backlog, skipped))
       return 0;
-    }
-    audio = getAudioDataFromNumber(wifiLastNumber + 1);
-    if (audio == nullptr)
-    {
+    wifi_frame_pending = true;
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
-      // 只有下一帧已滑出历史窗口才跳到最新帧，并统计真正丢弃的中间帧。
-      wifi_debug_stats.skipped_frames += static_cast<uint32_t>(pending) - 1;
+    if (backlog > wifi_debug_stats.max_backlog) wifi_debug_stats.max_backlog = backlog;
+    wifi_debug_stats.skipped_frames += skipped;
 #endif
-      audio = newest;
-    }
   }
+  AudioData *audio = wifi_frame;
 
   if (!wifiStarted || (int32_t)(audio->num - wifiLastNumber) > 0) // 回绕安全的序号比较
   {
@@ -191,6 +230,7 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
 #endif
     wifiLastNumber = audio->num; // 完整分包成功后才标记，分配失败可在下一轮重试。
     wifiStarted = true;
+    wifi_frame_pending = false;
     return part_max;
   }
   else
@@ -202,6 +242,8 @@ uint8_t audio::buffer::getWiFiPacketFront(netbuf **buffers)
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
 void audio::buffer::getWiFiDebugStats(AudioTxBufferDebugStats &stats)
 {
+  BufferLock lock(sender_mutex);
+  if (!lock) { stats = {}; return; }
   stats = wifi_debug_stats;
   wifi_debug_stats = {};
 }
@@ -215,7 +257,8 @@ static uint8_t bleSendPartMax = 0;  // 正在发送帧的总分片数
 
 bool audio::buffer::getBLEPacket(CompactAudioPacket &packet)
 {
-  if (!data_present)
+  BufferLock sender_lock(sender_mutex);
+  if (!sender_lock || data == nullptr)
   {
     return false;
   }
@@ -223,23 +266,9 @@ bool audio::buffer::getBLEPacket(CompactAudioPacket &packet)
   // 当前帧已发完:选择下一帧(按序优先,积压超出历史窗口时跳到最新帧)
   if (bleSendPart >= bleSendPartMax)
   {
-    AudioData *newest = getAudioDataFront();
-    AudioData *audio = newest;
-    if (bleStarted)
-    {
-      audio = getAudioDataFromNumber(bleLastNumber + 1);
-      if (audio == nullptr)
-      {
-        // 积压丢失,跳到最新帧;若只是尚无新帧,下方判断会拒绝
-        audio = newest;
-      }
-    }
-    if (audio == nullptr || audio->size == 0 ||
-        (bleStarted && (int32_t)(audio->num - bleLastNumber) <= 0)) // 回绕安全的序号比较
-    {
-      // 尚无新帧可发
-      return false;
-    }
+    uint32_t backlog = 0, skipped = 0;
+    if (!snapshotFrame(*ble_frame, bleStarted, bleLastNumber, backlog, skipped)) return false;
+    AudioData *audio = ble_frame;
     bleSendNumber = audio->num;
     bleSendPartMax = rf::audio_packet::part_count(
         static_cast<uint16_t>(audio->size), rf::audio_packet::BLE_PAYLOAD_CAPACITY);
@@ -250,23 +279,15 @@ bool audio::buffer::getBLEPacket(CompactAudioPacket &packet)
     bleSendPart = 0;
   }
 
-  // 按帧号重新定位帧数据(环形槽位可能已被写端覆盖,必须校验帧号)
-  AudioData *audio = getAudioDataFromNumber(bleSendNumber);
-  if (audio == nullptr || audio->num != bleSendNumber)
-  {
-    // 帧已滑出历史窗口,放弃当前帧,下一轮重新选帧
-    bleSendPart = 0;
-    bleSendPartMax = 0;
-    return false;
-  }
-
   // 填充分片(热路径零动态分配,缓冲由调用方提供)
-  fillPacket(packet, *audio, bleSendPart, false);
+  fillPacket(packet, *ble_frame, bleSendPart, false);
   return true;
 }
 
 void audio::buffer::confirmBLEPacketSent()
 {
+  BufferLock lock(sender_mutex);
+  if (!lock || bleSendPart >= bleSendPartMax) return;
   bleSendPart++;
   if (bleSendPart >= bleSendPartMax)
   {
@@ -278,6 +299,9 @@ void audio::buffer::confirmBLEPacketSent()
 
 void audio::buffer::restart()
 {
+  BufferLock sender_lock(sender_mutex);
+  BufferLock publication_lock(publication_mutex);
+  if (!sender_lock || !publication_lock || data == nullptr) return;
   for (int i = 0; i < AUDIO_BUFFER_MAX_BUFFER_SIZE; i++)
   {
     data[i].num = 0;
@@ -286,6 +310,9 @@ void audio::buffer::restart()
   data_pointer = 0;
   data_number = 0;
   data_present = false;
+  data_count = 0;
+  write_pending = false;
+  wifi_frame_pending = false;
   wifiLastNumber = 0;
   wifiStarted = false;
   bleLastNumber = 0;
@@ -301,7 +328,22 @@ void audio::buffer::restart()
 void audio::buffer::setup()
 {
   LOGGER_INFO("Audio Buffer is starting...");
-  data = (AudioData *)heap_caps_malloc(sizeof(AudioData) * AUDIO_BUFFER_MAX_BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_32BIT);
+  publication_mutex = xSemaphoreCreateMutex();
+  sender_mutex = xSemaphoreCreateMutex();
+  data = (AudioData *)heap_caps_malloc(sizeof(AudioData) * (AUDIO_BUFFER_MAX_BUFFER_SIZE + 3), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (data == nullptr || publication_mutex == nullptr || sender_mutex == nullptr)
+  {
+    if (publication_mutex != nullptr) vSemaphoreDelete(publication_mutex);
+    if (sender_mutex != nullptr) vSemaphoreDelete(sender_mutex);
+    publication_mutex = sender_mutex = nullptr;
+    heap_caps_free(data);
+    data = nullptr;
+    LOGGER_ERROR("Audio Buffer allocation failed!");
+    return;
+  }
+  write_frame = &data[AUDIO_BUFFER_MAX_BUFFER_SIZE];
+  wifi_frame = write_frame + 1;
+  ble_frame = write_frame + 2;
   restart();
   LOGGER_INFO("Audio Buffer is started!");
 }

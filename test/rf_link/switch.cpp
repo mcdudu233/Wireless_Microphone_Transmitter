@@ -19,7 +19,8 @@ constexpr int BLE_GAP_CONN_MODE_UND = 2, BLE_GAP_DISC_MODE_GEN = 2;
 struct ble_l2cap_chan {};
 struct ble_l2cap_event {};
 struct ble_gap_conn_desc {
-  int conn_handle = 1, conn_itvl = 6, conn_latency = 0, supervision_timeout = 30;
+  uint16_t conn_handle = 1;
+  int conn_itvl = 6, conn_latency = 0, supervision_timeout = 30;
   struct { int encrypted = 0, authenticated = 0, bonded = 0; } sec_state;
 };
 struct ble_gap_event {
@@ -50,10 +51,16 @@ namespace audio {
     static bool active;
     static unsigned starts, stops;
     static AudioRate captureRate;
+    static unsigned failures;
+    static bool failedLock;
     void off() { active = false; ++stops; }
     bool isOn() { return active; }
-    void on(AudioChannel, AudioRate rate, AudioBit, AudioCodec, AudioMode, AudioGain, bool, bool, OpusSettings) {
-      active = true; captureRate = rate; ++starts;
+    bool on(AudioChannel, AudioRate rate, AudioBit, AudioCodec, AudioMode, AudioGain, bool, bool, OpusSettings) {
+      ++starts;
+      if (failedLock) return false;
+      active = false;
+      if (failures) { --failures; return false; }
+      active = true; captureRate = rate; return true;
     }
     void setMode(AudioMode) {}
     void setGain(AudioGain) {}
@@ -63,6 +70,12 @@ namespace audio {
     void restart() { staleFrames = 0; ++restarts; }
   }
 }
+static struct {
+  unsigned cancellations = 0;
+  bool init() { return true; }
+  void stop() {}
+  void cancel(uint16_t) { ++cancellations; }
+} bleReceiveRecovery;
 static uint32_t clockMs;
 static uint32_t millis() { return clockMs; }
 static bool bleIsOpen, bleIsClosing, bleIsAdvertising;
@@ -85,7 +98,7 @@ static void rf_note_receiver_packet(bool) {}
 static void ble_tx_reset_transport_state() {}
 static void xQueueReset(int) { queuedCommands = 0; ++queueResets; }
 static int ble_hs_hci_util_set_data_len(int, int, int) { return 0; }
-static int ble_gap_conn_find(int handle, ble_gap_conn_desc *desc) { *desc = {}; desc->conn_handle = handle; return 0; }
+static int ble_gap_conn_find(int handle, ble_gap_conn_desc *desc) { *desc = {}; desc->conn_handle = static_cast<uint16_t>(handle); return 0; }
 static int ble_svc_gap_device_name_set(const char *name) { assert(std::strcmp(name, BLE_NAME) == 0); return 0; }
 static const char *ble_svc_gap_device_name() { return BLE_NAME; }
 static int ble_gap_set_prefered_default_le_phy(int, int) { return 0; }
@@ -179,13 +192,13 @@ static bool change_mode(RFMode mode, bool wifi) {
   command->packet.serverControlRF.timing = rf_link_settings_default();
   return rf_receive_packet(storage, sizeof(storage), wifi);
 }
-static bool resume_audio(bool wifi) {
+static bool resume_audio(bool wifi, bool start = true, AudioRate rate = static_cast<AudioRate>(0)) {
   uint8_t storage[PACKET_SERVER_CONTROL_AUDIO_SIZE]{};
   Packet *command = reinterpret_cast<Packet *>(storage);
   command->type = PACKET_TYPE_SERVER_CONTROL_AUDIO;
   auto &control = command->packet.serverControlAudio;
-  control.start = true;
-  control.rate = config::status.audio.rate;
+  control.start = start;
+  control.rate = rate == 0 ? config::status.audio.rate : rate;
   control.bit = config::status.audio.bit;
   control.channel = config::status.audio.channel;
   control.codec = config::status.audio.codec;
@@ -261,6 +274,46 @@ static void switching_regression() {
   assert(ble_close());
 }
 
+static void failed_start_regression() {
+  config::status.rf.mode = RF_MODE_WIFI;
+  config::status.audio.rate = AUDIO_RATE_48000;
+  config::status.audio.bit = AUDIO_BIT_16;
+  config::status.audio.channel = AUDIO_CHANNEL_SINGLE;
+  config::status.audio.codec = AUDIO_CODEC_NONE;
+  config::status.opus = opus_settings_default();
+  config::status.audio.start = false; audio::encoder::active = false;
+  audio::encoder::failures = 2;
+  const auto before = audio::encoder::starts;
+  assert(resume_audio(true) && !config::status.audio.start && !audio::encoder::active);
+  assert(resume_audio(true) && !config::status.audio.start && !audio::encoder::active);
+  assert(resume_audio(true) && config::status.audio.start && audio::encoder::active);
+  assert(audio::encoder::starts == before + 3);
+  assert(resume_audio(true) && audio::encoder::starts == before + 3); // Idempotent success.
+  // A control-lock failure can leave the previous driver alive; repeat the pending restart.
+  audio::encoder::failedLock = true;
+  assert(resume_audio(true, true, AUDIO_RATE_96000) && !config::status.audio.start && audio::encoder::active);
+  audio::encoder::failedLock = false;
+  assert(resume_audio(true, true, AUDIO_RATE_96000) && config::status.audio.start);
+  assert(resume_audio(true, true, AUDIO_RATE_48000) && config::status.audio.start);
+  const auto after_lock_failure = audio::encoder::starts;
+  audio::encoder::failures = 1;
+  assert(resume_audio(true, true, AUDIO_RATE_96000) && !config::status.audio.start);
+  assert(audio::encoder::starts == after_lock_failure + 1); // Failed format restart must not start twice.
+  assert(resume_audio(true, true, AUDIO_RATE_96000) && config::status.audio.start);
+  const auto running = audio::encoder::starts;
+  assert(resume_audio(true, false, AUDIO_RATE_192000) && !config::status.audio.start && !audio::encoder::active);
+  assert(audio::encoder::starts == running); // Stop with a changed format never opens the driver.
+  assert(resume_audio(true, false) && audio::encoder::starts == running);
+  assert(resume_audio(true) && config::status.audio.start);
+  // A failed format clamp during RF switching also publishes the actual stopped state.
+  assert(ble_open()); config::status.rf.mode = RF_MODE_BLE; start_old_audio();
+  audio::encoder::failures = 1;
+  assert(change_mode(RF_MODE_WIFI_LR, false));
+  assert(!config::status.audio.start && !audio::encoder::active);
+  assert(resume_audio(true) && config::status.audio.start && audio::encoder::active);
+  wifi_close(); audio::encoder::off(); config::status.audio.start = false;
+}
+
 int main() {
   assert(ble_open());
   assert(bleIsOpen && bleSynced && bleAdvertisingPending && !bleIsAdvertising);
@@ -270,7 +323,9 @@ int main() {
   ++clockMs; ble_service_advertising();
   assert(advCalls == 2 && bleIsAdvertising && !bleAdvertisingPending && controllerAdvertising);
   ble_gap_event failed{}; failed.type = BLE_GAP_EVENT_CONNECT; failed.connect.status = 2;
+  const auto cancelled = bleReceiveRecovery.cancellations;
   controllerAdvertising = false; ble_gap_handler(&failed, nullptr);
+  assert(bleReceiveRecovery.cancellations == cancelled); // Failed GAP connect has no valid handle.
   assert(!bleIsAdvertising && bleAdvertisingPending);
   clockMs += RF_LINK_RETRY_PERIOD_MS; ble_service_advertising();
   assert(bleIsAdvertising && controllerAdvertising);
@@ -310,5 +365,6 @@ int main() {
   assert(interfaceDestructions == 1 && !netif.driver && !netif.handlers && wifiNetIF == nullptr && !wifiIsOpen);
   wifi_close(); assert(interfaceDestructions == 1);
   switching_regression();
+  failed_start_regression();
   std::puts("PASS: repeated BLE connection/stack cycles and WiFi cleanup");
 }

@@ -82,7 +82,7 @@ static SemaphoreHandle_t encoder_mutex = NULL;
 // 使音频任务在帧边界主动让出CPU，避免跨核RF任务永久饥饿。
 static std::atomic_uint32_t encoder_control_waiters{0};
 
-static volatile bool powerOn = false;
+static std::atomic<bool> powerOn{false};
 
 static void closeCodecLocked()
 {
@@ -827,13 +827,13 @@ void audio::encoder::setup()
   LOGGER_INFO("Audio Encoder is started!");
 }
 
-void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec,
+bool audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec,
                         AudioMode mode, AudioGain gain, bool lowLatency, bool dre,
                         OpusSettings opus)
 {
   if (encoder_mutex == NULL || !encoderControlTake())
   {
-    return;
+    return false;
   }
 
   if (powerOn)
@@ -881,7 +881,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     LOGGER_WARN("Audio Encoder cannot create I2S channel: %s", esp_err_to_name(i2s_result));
     encoderOffLocked(false);
     encoderControlGive();
-    return;
+    return false;
   }
 
   i2s_result = i2s_channel_init_std_mode(i2s_rx_handle, &std_cfg);
@@ -890,7 +890,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     LOGGER_WARN("Audio Encoder cannot configure I2S: %s", esp_err_to_name(i2s_result));
     encoderOffLocked(false);
     encoderControlGive();
-    return;
+    return false;
   }
 
   i2s_result = i2s_channel_enable(i2s_rx_handle);
@@ -899,7 +899,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     LOGGER_WARN("Audio Encoder cannot enable I2S: %s", esp_err_to_name(i2s_result));
     encoderOffLocked(false);
     encoderControlGive();
-    return;
+    return false;
   }
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   logI2SClock(i2s_rx_handle, static_cast<uint32_t>(i2s_rate),
@@ -925,7 +925,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
       LOGGER_WARN("Audio Encoder cannot create channel converter: %d", static_cast<int>(ae_result));
       encoderOffLocked(false);
       encoderControlGive();
-      return;
+      return false;
     }
   }
   // 启动比特转换
@@ -943,7 +943,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
       LOGGER_WARN("Audio Encoder cannot create bit converter: %d", static_cast<int>(ae_result));
       encoderOffLocked(false);
       encoderControlGive();
-      return;
+      return false;
     }
   }
   if (!openCodecLocked(codec, rate, bit, channel, opus))
@@ -951,7 +951,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
     LOGGER_WARN("Audio Encoder cannot configure codec %u.", static_cast<unsigned int>(codec));
     encoderOffLocked(false);
     encoderControlGive();
-    return;
+    return false;
   }
   powerOn = true;
   LOGGER_INFO("Audio Encoder is on: %luHz/%ubit/%uch codec=%u mode=%u gain=%d lowLatency=%u dre=%u.", static_cast<unsigned long>(i2s_rate),
@@ -959,6 +959,7 @@ void audio::encoder::on(AudioChannel channel, AudioRate rate, AudioBit bit, Audi
               static_cast<unsigned int>(i2s_codec), static_cast<unsigned int>(i2s_mode),
               static_cast<int>(i2s_gain), i2s_low_latency ? 1u : 0u, i2s_dre ? 1u : 0u);
   encoderControlGive();
+  return true;
 }
 
 void audio::encoder::off()

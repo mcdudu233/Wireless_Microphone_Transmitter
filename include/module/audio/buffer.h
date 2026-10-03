@@ -48,16 +48,12 @@ namespace audio::buffer
   uint8_t getPointer();
   // 获取当前音频包号码
   uint32_t getNumber();
-  // 获取目前的音频原始数据包
-  AudioData *getAudioDataFront();
-  // 根据音频包号码获取音频原始数据包
-  AudioData *getAudioDataFromNumber(uint32_t number);
 
   /* 写入数据 */
-  // 获取写入数据的指针(此时包对读取端不可见,写入完成后必须调用commitWrite发布)
+  // 单生产者暂存区，不占用可读历史槽；写完后调用commitWrite发布。
   uint8_t *getWritePointer(uint32_t packet_size, uint16_t pcm_size, AudioCodec codec,
                            uint8_t level_l, uint8_t level_r);
-  // 发布getWritePointer写入的数据包(推进指针使其对发送端可见)
+  // 在互斥保护下发布完整帧；restart会取消尚未提交的写入。
   void commitWrite();
 
   /* 读取WiFi数据 */

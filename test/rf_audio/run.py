@@ -47,13 +47,16 @@ def build(repo, out, compiler):
             closing += 1
         functions.append(encoder_source[start:closing])
     (out / 'encoder_gain_functions.h').write_text('\n'.join(functions), encoding='utf-8')
-    start = rf_source.index('case BLE_L2CAP_EVENT_COC_DATA_RECEIVED:')
-    opening = rf_source.index('{', start)
-    depth, closing = 1, opening + 1
-    while depth:
-        depth += (rf_source[closing] == '{') - (rf_source[closing] == '}')
-        closing += 1
-    (out / 'ble_receive_case.h').write_text(rf_source[start:closing], encoding='utf-8')
+    cases = []
+    for name in ('COC_ACCEPT', 'COC_DATA_RECEIVED'):
+        start = rf_source.index('case BLE_L2CAP_EVENT_' + name + ':')
+        opening = rf_source.index('{', start)
+        depth, closing = 1, opening + 1
+        while depth:
+            depth += (rf_source[closing] == '{') - (rf_source[closing] == '}')
+            closing += 1
+        cases.append(rf_source[start:closing])
+    (out / 'ble_receive_case.h').write_text('\n'.join(cases), encoding='utf-8')
     msvc = Path(compiler).name.lower() in ('cl', 'cl.exe')
     env = dict(os.environ)
     if msvc and (not shutil.which(compiler) or not env.get('INCLUDE')):
@@ -74,7 +77,7 @@ def build(repo, out, compiler):
         command = [compiler, '/nologo', '/std:c++20', '/EHsc', '/W4', '/WX', '/utf-8', '/DBUILD_DEBUG',
                    '/I' + str(here / 'fakes'), '/I' + str(include), '/I' + str(out), str(here / 'transport.cpp'), '/Fe:' + str(exe)]
     else:
-        command = [compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-DBUILD_DEBUG',
+        command = [compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread', '-DBUILD_DEBUG',
                    '-I' + str(here / 'fakes'), '-I' + str(include), '-I' + str(out), str(here / 'transport.cpp'), '-o', str(exe)]
     subprocess.run(command, cwd=out, env=env, check=True)
     return exe

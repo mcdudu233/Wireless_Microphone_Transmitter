@@ -23,7 +23,8 @@ namespace audio::encoder
 #if defined(BUILD_DEBUG) || defined(ENABLE_RUNTIME_DIAGNOSTICS)
   void debug_log_snapshot();
 #endif
-  void on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec, AudioMode mode, AudioGain gain,
+  // 仅在全部 I2S/转换器/编码器资源就绪后返回 true。
+  bool on(AudioChannel channel, AudioRate rate, AudioBit bit, AudioCodec codec, AudioMode mode, AudioGain gain,
           bool lowLatency, bool dre, OpusSettings opus);
   void off();
   bool isOn();

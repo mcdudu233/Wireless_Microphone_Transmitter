@@ -850,6 +850,9 @@ static QueueHandle_t bleReceiveQueue;
 static void ble_start_advertising();
 static void ble_stop_advertising();
 
+#include "module/rf_ble_receive.h"
+static BleReceiveRecovery<CONFIG_BT_NIMBLE_MAX_CONNECTIONS> bleReceiveRecovery;
+
 static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
 {
   int rc;
@@ -884,6 +887,7 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
     else
     {
       LOGGER_WARN("BLE L2CAP COC error: %d", event->connect.status);
+      bleReceiveRecovery.request(event->connect.conn_handle);
     }
     break;
   }
@@ -902,7 +906,7 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
                                            ? led::LinkPhase::WAITING : led::LinkPhase::CONNECTING);
       LOGGER_INFO("BLE channel disconnected.");
       if (!bleIsClosing && bleIsOpen && bleConnectionHandle != BLE_HS_CONN_HANDLE_NONE)
-        ble_gap_terminate(bleConnectionHandle, BLE_ERR_REM_USER_CONN_TERM);
+        bleReceiveRecovery.request(bleConnectionHandle);
     }
     break;
   }
@@ -921,22 +925,9 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
   // 接收连接事件
   case BLE_L2CAP_EVENT_COC_ACCEPT:
   {
-    // 接受连接
-    os_mbuf *sdu_rx;
-    sdu_rx = os_msys_get_pkthdr(BLE_RECEIVE_DATA_MAX, 0);
-    if (sdu_rx == NULL)
-    {
-      LOGGER_WARN("BLE L2CAP accept no memory!");
-      break;
-    }
-    rc = ble_l2cap_recv_ready(event->accept.chan, sdu_rx);
-    if (rc != 0)
-    {
-      LOGGER_WARN("BLE L2CAP accept failed!");
-      break;
-    }
-    LOGGER_INFO("BLE L2CAP accept request.");
-    break;
+    const int ready = ble_prepare_receive(event->accept.chan);
+    if (ready != 0) LOGGER_WARN("BLE L2CAP accept rejected: rc=%d", ready);
+    return ready; // 缺少接收缓冲时拒绝 CoC，不能接受后永久耗尽信用。
   }
 
   // 接收到数据事件
@@ -962,19 +953,12 @@ static int ble_l2cap_handler(struct ble_l2cap_event *event, void *arg)
       os_mbuf_free_chain(event->receive.sdu_rx);
     }
 
-    // 响应数据 准备接收下一个数据包
-    os_mbuf *sdu_rx;
-    sdu_rx = os_msys_get_pkthdr(BLE_RECEIVE_DATA_MAX, 0);
-    if (sdu_rx == NULL)
-    {
-      LOGGER_WARN("BLE L2CAP accept no memory!");
-      break;
-    }
-    rc = ble_l2cap_recv_ready(event->receive.chan, sdu_rx);
+    // 无法重新接收时释放 GAP，由原有配对流程重新建立完整 CoC。
+    rc = ble_prepare_receive(event->receive.chan);
     if (rc != 0)
     {
-      LOGGER_WARN("BLE L2CAP accept failed!");
-      break;
+      LOGGER_WARN("BLE L2CAP receive cannot rearm: rc=%d", rc);
+      bleReceiveRecovery.request(event->receive.conn_handle);
     }
     break;
   }
@@ -999,6 +983,7 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
     bleIsAdvertising = false;
     if (event->connect.status == 0)
     {
+      bleReceiveRecovery.cancel(event->connect.conn_handle);
       // 设置蓝牙控制器包长提升性能
       rc = ble_hs_hci_util_set_data_len(event->connect.conn_handle, BLE_PACKET_LENGTH, BLE_PACKET_TIME);
       if (rc != 0)
@@ -1036,6 +1021,7 @@ static int ble_gap_handler(struct ble_gap_event *event, void *arg)
   // 断开连接事件
   case BLE_GAP_EVENT_DISCONNECT:
   {
+    bleReceiveRecovery.cancel(event->disconnect.conn.conn_handle);
     if (bleConnectionHandle != event->disconnect.conn.conn_handle)
       break;
     bleConnectionHandle = BLE_HS_CONN_HANDLE_NONE;
@@ -1259,6 +1245,7 @@ static bool ble_close()
       return false;
     }
     // 反初始化NimBLE
+    bleReceiveRecovery.stop();
     rc = nimble_port_deinit();
     if (rc != 0)
     {
@@ -1304,6 +1291,11 @@ static bool ble_open()
   // 初始化键值存储回调:否则协议栈启动时"Failed to persist local IRK"告警
   // (本机不使用加密/绑定,仅注册RAM存储让IRK写入成功)
   ble_store_config_init();
+  if (!bleReceiveRecovery.init())
+  {
+    nimble_port_deinit();
+    return false;
+  }
 
   // 初始化配置
   ble_hs_cfg.reset_cb = ble_on_reset;
@@ -1314,6 +1306,7 @@ static bool ble_open()
   if (rc != 0)
   {
     LOGGER_WARN("BLE failed to create config L2CAP server: %d", rc);
+    bleReceiveRecovery.stop();
     nimble_port_deinit();
     return false;
   }
@@ -1605,13 +1598,13 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
         config::status.audio.bit = AUDIO_BIT_16;
         if (audio::encoder::isOn())
         {
-          audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
+          config::status.audio.start = audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
                              config::status.audio.bit, config::status.audio.codec,
                              config::status.audio.mode,
                              config::status.audio.gain,
                              config::status.audio.lowLatency, config::status.audio.dre,
                              config::status.opus);
-          codecInfoPending = true;
+          codecInfoPending = config::status.audio.start;
         }
       }
     }
@@ -1662,33 +1655,25 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
     if (src->rate > AUDIO_RATE_96000)
       src->lowLatency = false;
     // 输入增强选项经MD0/MD1引脚生效,必须在编码器重启时应用(芯片要求时钟前设置),视为格式变更
-    if (config::status.audio.channel != src->channel ||
+    const bool formatChanged = config::status.audio.channel != src->channel ||
         config::status.audio.rate != src->rate ||
         config::status.audio.bit != src->bit || config::status.audio.codec != src->codec ||
         config::status.audio.lowLatency != src->lowLatency || config::status.audio.dre != src->dre ||
         config::status.opus.bitrate != src->opus.bitrate ||
         config::status.opus.complexity != src->opus.complexity ||
-        config::status.opus.application != src->opus.application)
-    {
-      if (audio::encoder::isOn())
-      {
-        audio::encoder::on(src->channel, src->rate, src->bit, src->codec,
-                           config::status.audio.mode, config::status.audio.gain,
-                           src->lowLatency, src->dre, src->opus);
-        codecInfoPending = true;
-      }
-      config::status.audio.channel = src->channel;
-      config::status.audio.rate = src->rate;
-      config::status.audio.bit = src->bit;
-      config::status.audio.codec = src->codec;
-      config::status.audio.lowLatency = src->lowLatency;
-      config::status.audio.dre = src->dre;
-      config::status.opus = src->opus;
-    }
+        config::status.opus.application != src->opus.application;
+    const bool needsStart = src->start && (formatChanged || !config::status.audio.start || !audio::encoder::isOn());
+    config::status.audio.channel = src->channel;
+    config::status.audio.rate = src->rate;
+    config::status.audio.bit = src->bit;
+    config::status.audio.codec = src->codec;
+    config::status.audio.lowLatency = src->lowLatency;
+    config::status.audio.dre = src->dre;
+    config::status.opus = src->opus;
     // 音频模式改变
     if (config::status.audio.mode != src->mode)
     {
-      if (audio::encoder::isOn())
+      if (!needsStart && src->start && audio::encoder::isOn())
       {
         audio::encoder::setMode(src->mode);
       }
@@ -1696,29 +1681,26 @@ static bool rf_receive_packet(const uint8_t *data, size_t len, bool wifi)
     }
     if (config::status.audio.gain != src->gain)
     {
-      if (audio::encoder::isOn())
+      if (!needsStart && src->start && audio::encoder::isOn())
       {
         audio::encoder::setGain(src->gain);
       }
       config::status.audio.gain = src->gain;
     }
-    // 打开或者关闭音频传输
-    if (config::status.audio.start != src->start)
+    // 状态反映实际运行结果；启动失败后相同命令仍会重试，格式变更只启动一次。
+    if (needsStart)
     {
-      if (src->start)
-      {
-        audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
+      config::status.audio.start = audio::encoder::on(config::status.audio.channel, config::status.audio.rate,
                            config::status.audio.bit, config::status.audio.codec,
                            config::status.audio.mode, config::status.audio.gain,
                            config::status.audio.lowLatency, config::status.audio.dre,
                            config::status.opus);
-        codecInfoPending = true;
-      }
-      else
-      {
-        audio::encoder::off();
-      }
-      config::status.audio.start = src->start;
+      codecInfoPending = config::status.audio.start;
+    }
+    else
+    {
+      if (!src->start && audio::encoder::isOn()) audio::encoder::off();
+      config::status.audio.start = src->start && audio::encoder::isOn();
     }
     rf_note_receiver_packet(wifi);
     break;
