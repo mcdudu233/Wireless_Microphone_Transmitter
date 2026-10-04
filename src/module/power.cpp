@@ -59,6 +59,9 @@ static void power_handle(void *arg)
   // 按钮状态
   bool buttonDown = false;
   unsigned long buttonLastTime = 0;
+  bool buttonReady = false;
+  bool buttonReleasePending = false;
+  unsigned long buttonReleaseTime = 0;
 
   // 电池状态
   uint8_t lowBatterySamples = 0;
@@ -87,8 +90,24 @@ static void power_handle(void *arg)
       power::deepSleep();
     }
 
-    // 长按关机
-    if (digitalRead(BUTTON_IO) == LOW)
+    // 开机长按必须先稳定松开，避免同一次按住立即显示红灯并触发关机。
+    // 只屏蔽关机手势，不阻塞 RF 初始化、电池保护或状态灯刷新。
+    const bool buttonPressed = digitalRead(BUTTON_IO) == LOW;
+    if (!buttonReady)
+    {
+      if (buttonPressed)
+        buttonReleasePending = false;
+      else if (!buttonReleasePending)
+      {
+        buttonReleasePending = true;
+        buttonReleaseTime = nowTime;
+      }
+      else if (nowTime - buttonReleaseTime >= BUTTON_RELEASE_DEBOUNCE_TIME)
+        buttonReady = true;
+    }
+
+    // 重新按住才开始关机计时。
+    if (buttonReady && buttonPressed)
     {
       if (!buttonDown)
         buttonLastTime = nowTime;
@@ -171,7 +190,7 @@ static void wakeUp()
     {
       if (digitalRead(BUTTON_IO) == LOW)
       {
-        uint8_t tmp = (i * 1.0 / BUTTON_POWERON_TIME) * 255;
+        uint8_t tmp = static_cast<uint8_t>(uint32_t(i) * 255U / BUTTON_POWERON_TIME);
         led::rgb(0, tmp, 0);
       }
       else
@@ -190,7 +209,7 @@ static void wakeUp()
 
   case ESP_SLEEP_WAKEUP_UNDEFINED:
   {
-    led::green();
+    // 自动上电直接显示等待配对灯效；绿色确认只用于按键开机。
     LOGGER_INFO("Power is normal started.");
     break;
   }

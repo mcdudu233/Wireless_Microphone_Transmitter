@@ -1,7 +1,8 @@
 
 This directory is intended for PlatformIO Test Runner and project tests.
 
-Focused host regressions: [audio packetization/BLE recovery](rf_audio/README.md),
+Focused host regressions: [battery/charging and startup/shutdown](power/README.md),
+[audio packetization/BLE recovery](rf_audio/README.md),
 [encoder startup failure](audio_start/README.md), and [RF switching/link detection](rf_link/README.md).
 
 Unit Testing is a software testing method by which individual units of

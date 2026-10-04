@@ -1,4 +1,4 @@
-# 电池与充电状态回归
+# 电池、充电与开关机状态回归
 
 从 `code/` 根目录在配置好 C++ 编译器的终端中运行：
 
@@ -9,6 +9,13 @@ python Transmitter/test/power/run.py --compiler cl --output "$env:TEMP/mic-batte
 测试实际的 `include/module/battery_monitor.h`：电池供电启动、低电保护所需电量、
 USB 迟滞与压降去抖、稳定充电、短暂 CHRG 高电平、充满结束、20Hz 无电池脉冲与
 采样混叠、电池热插拔、ADC 噪声/短暂掉值、真实低压电池、校准及时间/边沿计数回绕。
+
+同时提取并执行实际 `src/module/power.cpp` 的 `wakeUp()` 与完整电源任务，
+模拟 GPIO、时钟与任务调度，验证按键开机仍保留绿色确认、开机后持续按住不触发
+关机提示或关机、松开抖动、稳定松开后重新长按、松开取消关机及时间回绕。
+USB 自动上电覆盖有电池和无电池两种情况，检查不会调用绿色开机提示，
+并进入常规链路状态刷新；等待松手期间仍处理电池保护、RF 状态与灯效刷新。
+指示灯硬件由调用记录替代，真实 WS2812 显色、按钮触点波形及上电时序仍需实机验证。
 
 硬件依据：板卡网表的 CHARGING 经 R4 连接 U6.1，BAT 经 R8/R12 分压接 ADC。
 [UMW TP4057 数据手册第 8 页](https://www.umw-ic.com/static/pdf/237dc33bb3ff711b005673b5bc907a48.pdf)

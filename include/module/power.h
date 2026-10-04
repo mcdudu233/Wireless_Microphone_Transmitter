@@ -8,6 +8,7 @@
 #define BUTTON_SHUTDOWN_TIME (2 * 1000) // 长按2秒钟关机
 #define BUTTON_POWERON_TIME (1 * 1000)  // 长按1秒钟开机
 #define BUTTON_WAIT_TIME (1 * 1000)     // 防止唤醒时间
+#define BUTTON_RELEASE_DEBOUNCE_TIME 30 // 开机后稳定松开，再接受关机长按
 
 #define CHARGING_IO GPIO_NUM_21
 #define BATTERY_MAX 4.2                 // 电池最高电压
